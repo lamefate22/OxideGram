@@ -1000,6 +1000,7 @@ pub fn register_ox_table(
     stop_tx: watch::Sender<bool>,
     timer_hub: Arc<TimerHub>,
     storage: crate::infrastructure::lua::storage::BotStorage,
+    sticker_cache: crate::infrastructure::lua::stickers::StickerCache,
 ) -> Result<(), ScriptError> {
     let ox_table = lua.create_table().map_err(ScriptError::LuaError)?;
 
@@ -1374,6 +1375,35 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
     ox_table
         .set("send_voice", send_voice_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // ox.send_sticker(chat_id, target, [sub_or_delay], [delay]) OR ox.send_sticker { ... }
+    let client_clone = client.clone();
+    let sticker_peer_refs = Arc::clone(&peer_refs);
+    let sticker_cache_clone = Arc::clone(&sticker_cache);
+    let send_sticker_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
+                let client = client_clone.clone();
+                let peer_refs = Arc::clone(&sticker_peer_refs);
+                let cache = Arc::clone(&sticker_cache_clone);
+                async move {
+                    let (chat_id, target, delay) =
+                        crate::infrastructure::lua::stickers::parse_send_sticker_args(
+                            a1, a2, a3, a4,
+                        )?;
+                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
+                    crate::infrastructure::lua::stickers::resolve_and_send_sticker(
+                        &client, peer_ref, &target, None, delay, &cache,
+                    )
+                    .await?;
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    ox_table
+        .set("send_sticker", send_sticker_fn)
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_typing(chat_id)

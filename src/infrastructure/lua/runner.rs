@@ -35,6 +35,7 @@ pub struct LuaBotRunner {
     pub lua: Lua,
     pub message_handlers: Arc<Mutex<Vec<RegisteredHandler>>>,
     pub chat_markups: Arc<RwLock<HashMap<i64, MessageMarkup>>>,
+    pub sticker_cache: crate::infrastructure::lua::stickers::StickerCache,
     peer_refs: Arc<RwLock<HashMap<i64, PeerRef>>>,
     console: Arc<dyn BotConsole>,
     stop_tx: watch::Sender<bool>,
@@ -55,6 +56,7 @@ impl LuaBotRunner {
         let message_handlers = Arc::new(Mutex::new(Vec::new()));
         let peer_refs = Arc::new(RwLock::new(HashMap::new()));
         let chat_markups = Arc::new(RwLock::new(HashMap::new()));
+        let sticker_cache = crate::infrastructure::lua::stickers::new_sticker_cache();
         let (stop_tx, stop_rx) = watch::channel(false);
         let (timer_tx, timer_rx) = mpsc::channel(100);
         let timer_hub = Arc::new(TimerHub::new(timer_tx));
@@ -65,6 +67,7 @@ impl LuaBotRunner {
             lua,
             message_handlers,
             chat_markups,
+            sticker_cache,
             peer_refs,
             console,
             stop_tx,
@@ -104,6 +107,7 @@ impl LuaBotRunner {
             self.stop_tx.clone(),
             Arc::clone(&self.timer_hub),
             storage,
+            Arc::clone(&self.sticker_cache),
         )?;
 
         self.lua
@@ -157,6 +161,7 @@ impl LuaBotRunner {
             self.stop_tx.clone(),
             Arc::clone(&self.timer_hub),
             storage,
+            Arc::clone(&self.sticker_cache),
         )?;
 
         self.lua
@@ -949,6 +954,43 @@ impl LuaBotRunner {
             .map_err(ScriptError::LuaError)?;
         event_table
             .set("click_button", click_fn)
+            .map_err(ScriptError::LuaError)?;
+
+        // event.reply_sticker(target, [sub_or_delay], [delay]) OR event:reply_sticker { ... }
+        let client_sticker = self.client.clone();
+        let cache_sticker = Arc::clone(&self.sticker_cache);
+        let reply_sticker_fn = self
+            .lua
+            .create_async_function(
+                move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
+                    let client = client_sticker.clone();
+                    let cache = Arc::clone(&cache_sticker);
+                    async move {
+                        let (arg1, arg2, arg3) = if Self::is_event_table(&a1) {
+                            (a2.unwrap_or(Value::Nil), a3, a4)
+                        } else {
+                            (a1, a2, a3)
+                        };
+                        let (target, delay) =
+                            crate::infrastructure::lua::stickers::parse_reply_sticker_args(
+                                arg1, arg2, arg3,
+                            )?;
+                        crate::infrastructure::lua::stickers::resolve_and_send_sticker(
+                            &client,
+                            peer_ref,
+                            &target,
+                            Some(message_id),
+                            delay,
+                            &cache,
+                        )
+                        .await?;
+                        Ok(())
+                    }
+                },
+            )
+            .map_err(ScriptError::LuaError)?;
+        event_table
+            .set("reply_sticker", reply_sticker_fn)
             .map_err(ScriptError::LuaError)?;
 
         Ok(event_table)

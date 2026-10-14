@@ -549,6 +549,60 @@ ox.send_voice {
 
 ---
 
+### `ox.send_sticker`
+
+Sends a Telegram sticker to a chat. Supports official Telegram sticker packs by pack name / link and sticker index (1-based) or emoji, local sticker files (`.webp`, animated `.tgs`, video `.webm`), or MTProto document pointers. Fetched sticker sets are cached in-memory to minimize MTProto API calls.
+
+#### Syntax
+
+```lua
+ox.send_sticker(chat_id, source[, sub_or_delay[, delay]])
+ox.send_sticker(options_table)
+```
+
+#### Parameters
+
+| Parameter | Type | Required | Description | Default |
+|:---|:---|:---|:---|:---|
+| `chat_id` | `integer` | Yes | Target chat ID (required in table or as 1st argument). | — |
+| `source` | `string` \| `table` | Yes | Sticker pack name (`"HotCherry"`), `"Pack:Index"`, `"Pack:Emoji"`, local path (`"data/stickers/cat.webp"`), or table. | — |
+| `sub_or_delay` | `integer` \| `string` \| `number` | No | 1-based index within pack, emoji string (e.g. `"🔥"`), or delay in seconds. | `1` (first sticker) |
+| `delay` | `number` | No | Delay in seconds before sending. | `0` |
+| `options.chat_id` | `integer` | Yes | Target chat ID. | — |
+| `options.set` | `string` | No | Sticker pack name or Telegram link (e.g. `"HotCherry"`, `"https://t.me/addstickers/HotCherry"`). | `nil` |
+| `options.index` | `integer` | No | 1-based index of sticker in the pack. | `1` |
+| `options.emoji` | `string` | No | Target emoji matching sticker in the pack or local sticker alt. | `nil` |
+| `options.file` | `string` | No | Local filesystem path to `.webp`, `.tgs`, or `.webm` file. | `nil` |
+| `options.delay` | `number` | No | Delay in seconds before sending. | `0` |
+
+#### Examples
+
+```lua
+-- Example 1: Pack name and 1-based index
+ox.send_sticker(event.chat_id, "HotCherry", 1)
+ox.send_sticker(event.chat_id, "HotCherry:2", 0.5)
+
+-- Example 2: Pack name and emoji matching
+ox.send_sticker(event.chat_id, "Animals", "🐱")
+ox.send_sticker(event.chat_id, "Animals", "🔥", 1.0)
+
+-- Example 3: Full Telegram link with hash or index
+ox.send_sticker(event.chat_id, "https://t.me/addstickers/Animals#3")
+
+-- Example 4: Named options table
+ox.send_sticker {
+    chat_id = event.chat_id,
+    set = "HotCherry",
+    emoji = "🔥",
+    delay = 0.5,
+}
+
+-- Example 5: Local custom sticker file
+ox.send_sticker(event.chat_id, "data/stickers/custom.webp")
+```
+
+---
+
 ## Interactive Input
 
 Interactive prompt functions execute during script startup and configuration, prompting the operator via the console before the bot begins processing messages.
@@ -1157,6 +1211,55 @@ event:click_button {
     data = '{"com":"START_DIAL_POST","data":"1108360"}',
     delay = 1.0,
 }
+```
+
+---
+
+### `event:reply_sticker`
+
+Replies directly to this message with a sticker quote (`reply_to`). Supports Telegram sticker packs by pack name / URL and 1-based index or emoji, local files, and options tables. Both colon syntax (`event:reply_sticker(...)`) and dot syntax (`event.reply_sticker(...)`) are supported.
+
+#### Syntax
+
+```lua
+event:reply_sticker(source[, sub_or_delay[, delay]])
+event:reply_sticker(options_table)
+```
+
+#### Parameters
+
+| Parameter | Type | Required | Description | Default |
+|:---|:---|:---|:---|:---|
+| `source` | `string` \| `table` | Yes | Sticker pack name (`"HotCherry"`), `"Pack:Index"`, `"Pack:Emoji"`, local path (`"data/stickers/cat.webp"`), or table. | — |
+| `sub_or_delay` | `integer` \| `string` \| `number` | No | 1-based index within pack, emoji string (e.g. `"🔥"`), or delay in seconds. | `1` |
+| `delay` | `number` | No | Delay in seconds before sending. | `0` |
+| `options.set` | `string` | No | Sticker pack name or link. | `nil` |
+| `options.index` | `integer` | No | 1-based index of sticker in the pack. | `1` |
+| `options.emoji` | `string` | No | Emoji matching sticker in the pack or local sticker alt. | `nil` |
+| `options.file` | `string` | No | Local filesystem path to `.webp`, `.tgs`, or `.webm` file. | `nil` |
+| `options.delay` | `number` | No | Delay in seconds before sending. | `0` |
+
+#### Examples
+
+```lua
+-- Example 1: Reply with 1st sticker of pack
+event:reply_sticker("HotCherry:1")
+
+-- Example 2: Reply with specific index and delay
+event:reply_sticker("HotCherry", 2, 0.5)
+
+-- Example 3: Reply with sticker matching emoji
+event:reply_sticker("HotCherry", "🔥")
+
+-- Example 4: Named options table
+event:reply_sticker {
+    set = "HotCherry",
+    emoji = "🔥",
+    delay = 0.5,
+}
+
+-- Example 5: Local sticker file
+event:reply_sticker("data/stickers/custom.webp")
 ```
 
 ---

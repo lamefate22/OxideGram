@@ -375,6 +375,54 @@ end)
 
 ---
 
+## Sticker Sending and Automation
+
+Demonstrates responding with stickers from official Telegram sticker packs (by index or emoji), sending stickers to other chats, and using local sticker files:
+
+```lua
+ox.log:info("Sticker automation bot active")
+
+ox.on_message({ incoming = true, private = true }, function(event)
+    -- 1. Respond with a specific sticker from pack by 1-based index
+    if event.text == "/sticker" then
+        event:reply_sticker("HotCherry:1")
+        return
+    end
+
+    -- 2. Respond with a sticker from pack matching an emoji
+    if event.text:find("огонь") or event.text:find("fire") then
+        event:reply_sticker("HotCherry", "🔥", 0.5)
+        return
+    end
+
+    -- 3. Respond with sticker using named table syntax
+    if event.text == "/cat" then
+        event:reply_sticker {
+            set = "Animals",
+            index = 3,
+            delay = 0.5,
+        }
+        return
+    end
+
+    -- 4. Send sticker proactively to another chat or channel
+    if event.text:starts_with("/forward_sticker") then
+        local target_chat = -1001234567890
+        ox.send_sticker(target_chat, "HotCherry", 2)
+        event:reply("Sticker dispatched to channel!")
+        return
+    end
+
+    -- 5. Send custom local sticker file (.webp, .tgs, or .webm)
+    if event.text == "/custom" then
+        event:reply_sticker("data/stickers/badge.webp")
+        return
+    end
+end)
+```
+
+---
+
 ## Hot-Reload Workflow
 
 OxideGram monitors script files on disk and automatically hot-reloads code without interrupting active MTProto sessions:

@@ -192,6 +192,56 @@ impl BotSimulator {
         ox.set("send_voice", voice_fn)
             .map_err(ScriptError::LuaError)?;
 
+        // ox.send_sticker
+        let sticker_fn = self
+            .lua
+            .create_function(
+                |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
+                    let (chat_id, target, delay) =
+                        crate::infrastructure::lua::stickers::parse_send_sticker_args(
+                            a1, a2, a3, a4,
+                        )?;
+                    let d_str = delay
+                        .map(|d| format!(" (delay: {d:.1}s)"))
+                        .unwrap_or_default();
+                    match target {
+                        crate::infrastructure::lua::stickers::StickerTarget::Pack {
+                            set_name,
+                            index,
+                            emoji,
+                        } => {
+                            let spec = if let Some(i) = index {
+                                format!("index {i}")
+                            } else if let Some(e) = emoji {
+                                format!("emoji {e}")
+                            } else {
+                                "first sticker".to_string()
+                            };
+                            println!(
+                                "  \x1b[32m[BOT STICKER]\x1b[0m Chat: {chat_id} | Pack: \"{set_name}\" ({spec}){d_str}"
+                            );
+                        }
+                        crate::infrastructure::lua::stickers::StickerTarget::LocalFile { path, emoji } => {
+                            let e_str = emoji
+                                .map(|e| format!(" (emoji: {e})"))
+                                .unwrap_or_default();
+                            println!(
+                                "  \x1b[32m[BOT STICKER]\x1b[0m Chat: {chat_id} | File: \"{path}\"{e_str}{d_str}"
+                            );
+                        }
+                        crate::infrastructure::lua::stickers::StickerTarget::Document { id, .. } => {
+                            println!(
+                                "  \x1b[32m[BOT STICKER]\x1b[0m Chat: {chat_id} | Doc ID: {id}{d_str}"
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(ScriptError::LuaError)?;
+        ox.set("send_sticker", sticker_fn)
+            .map_err(ScriptError::LuaError)?;
+
         // ox.click_button
         let click_btn_fn = self
             .lua
@@ -894,6 +944,62 @@ impl BotSimulator {
             .map_err(ScriptError::LuaError)?;
         event.set("pin", pin_fn).map_err(ScriptError::LuaError)?;
 
+        // event.reply_sticker
+        let reply_sticker_fn = self
+            .lua
+            .create_function(
+                |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
+                    let (arg1, arg2, arg3) = if Self::is_sim_event_table(&a1) {
+                        (a2.unwrap_or(Value::Nil), a3, a4)
+                    } else {
+                        (a1, a2, a3)
+                    };
+                    let (target, delay) =
+                        crate::infrastructure::lua::stickers::parse_reply_sticker_args(
+                            arg1, arg2, arg3,
+                        )?;
+                    let d_str = delay
+                        .map(|d| format!(" (delay: {d:.1}s)"))
+                        .unwrap_or_default();
+                    match target {
+                        crate::infrastructure::lua::stickers::StickerTarget::Pack {
+                            set_name,
+                            index,
+                            emoji,
+                        } => {
+                            let spec = if let Some(i) = index {
+                                format!("index {i}")
+                            } else if let Some(e) = emoji {
+                                format!("emoji {e}")
+                            } else {
+                                "first sticker".to_string()
+                            };
+                            println!(
+                                "  \x1b[32m[EVENT REPLY STICKER]\x1b[0m Pack: \"{set_name}\" ({spec}){d_str}"
+                            );
+                        }
+                        crate::infrastructure::lua::stickers::StickerTarget::LocalFile { path, emoji } => {
+                            let e_str = emoji
+                                .map(|e| format!(" (emoji: {e})"))
+                                .unwrap_or_default();
+                            println!(
+                                "  \x1b[32m[EVENT REPLY STICKER]\x1b[0m File: \"{path}\"{e_str}{d_str}"
+                            );
+                        }
+                        crate::infrastructure::lua::stickers::StickerTarget::Document { id, .. } => {
+                            println!(
+                                "  \x1b[32m[EVENT REPLY STICKER]\x1b[0m Doc ID: {id}{d_str}"
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(ScriptError::LuaError)?;
+        event
+            .set("reply_sticker", reply_sticker_fn)
+            .map_err(ScriptError::LuaError)?;
+
         Ok(event)
     }
 
@@ -1218,6 +1324,49 @@ mod tests {
                 -- 3. Click with JSON string directly in query
                 local res3 = event:click('{"com":"START_DIAL_POST","data":"1108360"}')
                 assert(res3 == '{"com":"START_DIAL_POST","data":"1108360"}')
+            end)
+            return true
+        "#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let console = Arc::new(MockConsole);
+        let mut sim = BotSimulator::new(&script_path, console).await.unwrap();
+        sim.load_script().await.unwrap();
+        sim.simulate_incoming("test").await.unwrap();
+        let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn test_simulator_sticker_methods() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join("test_sim_stickers.lua");
+        let script = r#"
+            ox.on_message(function(event)
+                -- 1. ox.send_sticker with pack:index
+                ox.send_sticker(123456, "Animals:1")
+                ox.send_sticker(123456, "Animals", 2)
+                ox.send_sticker(123456, "Animals", 3, 0.1)
+
+                -- 2. ox.send_sticker with pack:emoji
+                ox.send_sticker(123456, "Animals", "🐱")
+                ox.send_sticker(123456, "Animals", "🔥", 0.1)
+
+                -- 3. ox.send_sticker with named table
+                ox.send_sticker { chat_id = 123456, set = "Animals", index = 1, delay = 0.05 }
+                ox.send_sticker { chat_id = 123456, set = "Animals", emoji = "🔥" }
+
+                -- 4. event:reply_sticker with pack:index
+                event:reply_sticker("Animals:1")
+                event:reply_sticker("Animals", 2)
+                event:reply_sticker("Animals", 3, 0.1)
+
+                -- 5. event:reply_sticker with pack:emoji
+                event:reply_sticker("Animals", "🐱")
+                event:reply_sticker("Animals", "🔥", 0.1)
+
+                -- 6. event:reply_sticker with named table
+                event:reply_sticker { set = "Animals", index = 1, delay = 0.05 }
+                event:reply_sticker { set = "Animals", emoji = "🔥" }
             end)
             return true
         "#;

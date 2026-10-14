@@ -7,6 +7,7 @@ pub mod flow;
 pub mod runner;
 pub mod simulator;
 pub mod stdlib;
+pub mod stickers;
 pub mod storage;
 
 #[allow(unused_imports)]

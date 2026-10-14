@@ -67,6 +67,25 @@
 ---@class EventDeleteTableOptions
 ---@field delay? number Optional delay in seconds.
 
+--- Options table for sticker sending.
+---@class StickerTableOptions
+---@field chat_id? integer Destination Telegram chat ID (required for ox.send_sticker).
+---@field chat? integer Alias for chat_id.
+---@field to? integer Alias for chat_id.
+---@field set? string Sticker pack name (short name or URL, e.g. "HotCherry", "https://t.me/addstickers/HotCherry").
+---@field pack? string Alias for set.
+---@field sticker? string Alias for set or combined "Pack:Index" string.
+---@field index? integer 1-based index of the sticker within the pack.
+---@field emoji? string Target emoji matching the sticker within the pack or local sticker alt.
+---@field emoticon? string Alias for emoji.
+---@field file? string Local path to .webp, .tgs, or .webm file.
+---@field path? string Alias for file.
+---@field id? integer Telegram document ID.
+---@field doc_id? integer Alias for id.
+---@field access_hash? integer Telegram document access hash.
+---@field file_reference? string|integer[] Base64 or byte array of file reference.
+---@field delay? number Optional delay in seconds before sending.
+
 --- Enriched Telegram message event passed to message callbacks and flow actions.
 ---@class MessageEvent
 ---@field text string Content of the message.
@@ -206,6 +225,33 @@ function MessageEvent:click(query_or_index, delay) end
 ---@param delay? number Optional delay in seconds.
 ---@return BotCallbackAnswer|boolean Result of clicking.
 function MessageEvent:click_button(callback_data, delay) end
+
+--- Replies directly to this message with a sticker (`reply_to`).
+--- Supports sticker pack name + index (1-based), sticker pack name + emoji, local file (.webp/.tgs/.webm), or options table.
+--- Supports both colon syntax (`event:reply_sticker(...)`) and dot syntax (`event.reply_sticker(...)`).
+---
+--- Example:
+--- ```lua
+--- event:reply_sticker("Animals:1")
+--- event:reply_sticker("Animals", 2)
+--- event:reply_sticker("Animals", "🐱")
+--- event:reply_sticker { set = "Animals", index = 1, delay = 0.5 }
+--- event:reply_sticker { set = "Animals", emoji = "🔥" }
+--- event:reply_sticker("data/stickers/cat.webp")
+--- ```
+---@overload fun(options: StickerTableOptions): nil
+---@overload fun(source: string, index: integer, delay?: number): nil
+---@overload fun(source: string, emoji: string, delay?: number): nil
+---@overload fun(source: string, delay?: number): nil
+---@overload fun(self: MessageEvent, options: StickerTableOptions): nil
+---@overload fun(self: MessageEvent, source: string, index: integer, delay?: number): nil
+---@overload fun(self: MessageEvent, source: string, emoji: string, delay?: number): nil
+---@overload fun(self: MessageEvent, source: string, delay?: number): nil
+---@param source string|StickerTableOptions Sticker pack short name, "Pack:Index", file path, or options table.
+---@param sub_or_delay? integer|string|number 1-based index, emoji string, or delay number.
+---@param delay? number Optional delay in seconds.
+---@return nil
+function MessageEvent:reply_sticker(source, sub_or_delay, delay) end
 
 --------------------------------------------------------------------------------
 -- 3. Message Filter Specification
@@ -691,6 +737,31 @@ function ox.send_audio(chat_id, path, caption, options) end
 ---@param options? MessageOptions|number
 ---@return nil
 function ox.send_voice(chat_id, path, caption, options) end
+
+--- Sends a Telegram sticker to the specified chat.
+--- Supports sticker pack name + index (1-based), sticker pack name + emoji, local file (.webp/.tgs/.webm), or options table.
+--- Automatically caches fetched sticker sets in memory to avoid repeated MTProto queries.
+---
+--- Example:
+--- ```lua
+--- ox.send_sticker(chat_id, "Animals:1")
+--- ox.send_sticker(chat_id, "Animals", 2)
+--- ox.send_sticker(chat_id, "Animals", "🐱")
+--- ox.send_sticker { chat_id = chat_id, set = "Animals", index = 1, delay = 0.5 }
+--- ox.send_sticker { chat_id = chat_id, set = "Animals", emoji = "🔥" }
+--- ox.send_sticker(chat_id, "data/stickers/cat.webp")
+--- ```
+---@overload fun(options: StickerTableOptions): nil
+---@overload fun(chat_id: integer, source: string, index: integer, delay?: number): nil
+---@overload fun(chat_id: integer, source: string, emoji: string, delay?: number): nil
+---@overload fun(chat_id: integer, source: string, delay?: number): nil
+---@overload fun(chat_id: integer, options: StickerTableOptions, delay?: number): nil
+---@param chat_id integer Peer chat ID.
+---@param source string|StickerTableOptions Sticker pack short name, "Pack:Index", file path, or options table.
+---@param sub_or_delay? integer|string|number 1-based index, emoji string, or delay number.
+---@param delay? number Optional delay in seconds.
+---@return nil
+function ox.send_sticker(chat_id, source, sub_or_delay, delay) end
 
 --- Schedules a recurring callback timer.
 ---@param duration_sec number Interval duration in seconds.

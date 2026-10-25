@@ -1,5 +1,15 @@
 //! Automation use-case ports.
 
+use crate::errors::OxideError;
+use async_trait::async_trait;
+
+/// Abstract interface for an initialized bot runner instance capable of executing its event loop.
+#[async_trait]
+pub trait BotRunnerInstance: Send + 'static {
+    /// Executes the bot's event loop until completion or shutdown.
+    async fn run_event_loop(&mut self) -> Result<(), OxideError>;
+}
+
 /// User input required while configuring a script before its event loop starts.
 pub trait BotConsole: Send + Sync {
     /// Prompts the user to enter arbitrary text.

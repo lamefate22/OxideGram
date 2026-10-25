@@ -471,3 +471,10 @@ impl LuaBotRunner {
         Ok(())
     }
 }
+
+#[async_trait::async_trait]
+impl crate::application::automation::BotRunnerInstance for LuaBotRunner {
+    async fn run_event_loop(&mut self) -> Result<(), OxideError> {
+        self.run_event_loop().await
+    }
+}

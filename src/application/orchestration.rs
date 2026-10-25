@@ -1,7 +1,7 @@
 //! Orchestration module managing multi-session and multi-bot cluster execution.
 
+use crate::application::automation::BotRunnerInstance;
 use crate::errors::{OxideError, format_error_chain};
-use crate::infrastructure::lua::LuaBotRunner;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -11,8 +11,8 @@ pub struct BotInstance {
     pub session_phone: String,
     /// Human-readable bot name.
     pub bot_name: String,
-    /// Initialized Lua runtime runner.
-    pub runner: LuaBotRunner,
+    /// Initialized bot runtime runner.
+    pub runner: Box<dyn BotRunnerInstance>,
 }
 
 impl BotInstance {
@@ -20,7 +20,7 @@ impl BotInstance {
     pub fn new(
         session_phone: impl Into<String>,
         bot_name: impl Into<String>,
-        runner: LuaBotRunner,
+        runner: Box<dyn BotRunnerInstance>,
     ) -> Self {
         Self {
             session_phone: session_phone.into(),
@@ -30,12 +30,12 @@ impl BotInstance {
     }
 }
 
-impl From<(String, String, LuaBotRunner)> for BotInstance {
-    fn from((session_phone, bot_name, runner): (String, String, LuaBotRunner)) -> Self {
+impl<R: BotRunnerInstance> From<(String, String, R)> for BotInstance {
+    fn from((session_phone, bot_name, runner): (String, String, R)) -> Self {
         Self {
             session_phone,
             bot_name,
-            runner,
+            runner: Box::new(runner),
         }
     }
 }

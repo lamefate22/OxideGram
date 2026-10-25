@@ -71,18 +71,6 @@ impl WindowsFingerprintCollector {
         }
         None
     }
-
-    /// Queries SMBIOS system UUID via PowerShell (best-effort).
-    fn query_smbios_uuid() -> Option<String> {
-        Self::run_command_silent(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance -Class Win32_ComputerSystemProduct).UUID",
-            ],
-        )
-    }
 }
 
 impl super::fingerprint::FingerprintCollector for WindowsFingerprintCollector {
@@ -131,11 +119,6 @@ impl super::fingerprint::FingerprintCollector for WindowsFingerprintCollector {
             .filter(|c| !c.is_empty())
         {
             probes.push(("win_computer_name", cname));
-        }
-
-        // 7. SMBIOS UUID (Optional best-effort)
-        if let Some(uuid) = Self::query_smbios_uuid() {
-            probes.push(("win_smbios_uuid", uuid));
         }
 
         HardwareFingerprint::from_probes(probes)

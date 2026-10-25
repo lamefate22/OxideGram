@@ -142,12 +142,41 @@ impl OxideConsole {
         Self
     }
 
-    /// Prints the compact application header before the interactive flow.
-    pub fn print_header(&self) {
-        println!(
-            "\n  OXIDEGRAM  v{}\n  Telegram automation / Lua 5.4\n",
-            env!("CARGO_PKG_VERSION")
+    /// Prints an informative modern dashboard header showing system status.
+    pub fn print_dashboard_header(&self, sessions: usize, bots: usize, has_vault: bool) {
+        let vault_str = if has_vault { "Active [OK]" } else { "None" };
+        let version = env!("CARGO_PKG_VERSION");
+
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let (c_cyan, c_dark, c_bold, c_green, c_reset) = if no_color {
+            ("", "", "", "", "")
+        } else {
+            ("\x1b[36m", "\x1b[90m", "\x1b[1m", "\x1b[32m", "\x1b[0m")
+        };
+
+        let raw_status = format!(
+            "  Sessions: {sessions} active   ·   Bots: {bots} ready   ·   Vault: {vault_str}"
         );
+
+        let target_inner_width: usize = 67;
+        let padding = target_inner_width.saturating_sub(raw_status.chars().count());
+
+        // Inner chars outside middle dashes:
+        // "─ OXIDEGRAM " (12) + " v" + version + " ─" (4 + version.len()) = 16 + version.len()
+        let fixed_inner_chars = 16 + version.chars().count();
+        let middle_dashes = target_inner_width.saturating_sub(fixed_inner_chars);
+
+        println!();
+        println!(
+            "  {c_dark}┌─{c_reset} {c_bold}{c_cyan}OXIDEGRAM{c_reset} {c_dark}{}{c_reset} {c_dark}v{version} ─┐{c_reset}",
+            "─".repeat(middle_dashes)
+        );
+        println!(
+            "  {c_dark}│{c_reset}  Sessions: {c_bold}{sessions}{c_reset} active   {c_dark}·{c_reset}   Bots: {c_bold}{bots}{c_reset} ready   {c_dark}·{c_reset}   Vault: {c_green}{vault_str}{c_reset}{}{c_dark}│{c_reset}",
+            " ".repeat(padding)
+        );
+        println!("  {c_dark}└{}┘{c_reset}", "─".repeat(target_inner_width));
+        println!();
     }
 
     /// Prompts the user to enter text.
@@ -227,20 +256,20 @@ fn render_config() -> RenderConfig<'static> {
         .with_attr(Attributes::BOLD);
 
     RenderConfig::empty()
-        .with_prompt_prefix(Styled::new("::").with_fg(accent))
-        .with_answered_prompt_prefix(Styled::new("ok").with_fg(Color::LightGreen))
+        .with_prompt_prefix(Styled::new("❯").with_fg(accent))
+        .with_answered_prompt_prefix(Styled::new("✔").with_fg(Color::LightGreen))
         .with_text_input(StyleSheet::new().with_fg(Color::White))
         .with_default_value(StyleSheet::new().with_fg(Color::DarkGrey))
         .with_help_message(StyleSheet::new().with_fg(Color::DarkGrey))
         .with_answer(StyleSheet::new().with_fg(accent))
         .with_error_message(
             ErrorMessageRenderConfig::empty()
-                .with_prefix(Styled::new("!!").with_fg(Color::LightRed))
+                .with_prefix(Styled::new("!! ").with_fg(Color::LightRed))
                 .with_message(StyleSheet::new().with_fg(Color::LightRed)),
         )
-        .with_highlighted_option_prefix(Styled::new(">").with_fg(accent))
-        .with_scroll_up_prefix(Styled::new("^").with_fg(Color::DarkGrey))
-        .with_scroll_down_prefix(Styled::new("v").with_fg(Color::DarkGrey))
+        .with_highlighted_option_prefix(Styled::new("❯").with_fg(accent))
+        .with_scroll_up_prefix(Styled::new("▲").with_fg(Color::DarkGrey))
+        .with_scroll_down_prefix(Styled::new("▼").with_fg(Color::DarkGrey))
         .with_option(StyleSheet::new().with_fg(Color::Grey))
         .with_selected_option(Some(strong))
         .with_canceled_prompt_indicator(Styled::new("canceled").with_fg(Color::DarkGrey))

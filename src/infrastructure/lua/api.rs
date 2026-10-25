@@ -1,9 +1,13 @@
 //! Registration and bindings for global `ox.*` Lua API methods.
 
 use crate::application::automation::BotConsole;
-use crate::domain::automation::MessageFilter;
-use crate::errors::ScriptError;
+use crate::domain::automation::{
+    ButtonKind, ChatType, FilterMatchResult, MessageFilter, MessageMarkup,
+};
+use crate::errors::{OxideError, ScriptError};
 use crate::infrastructure::NETWORK_TIMEOUT;
+use crate::infrastructure::lua::backend::TelegramBackend;
+use crate::infrastructure::lua::buttons::markup_to_lua_table;
 use crate::infrastructure::lua::filters::parse_message_filter;
 use grammers_client::Client;
 use grammers_client::message::InputMessage;
@@ -998,14 +1002,12 @@ pub fn create_stop_function(lua: &Lua, stop_tx: watch::Sender<bool>) -> mlua::Re
 #[allow(clippy::too_many_arguments)]
 pub fn register_ox_table(
     lua: &Lua,
-    client: Client,
+    backend: Arc<dyn TelegramBackend>,
     handlers: Arc<Mutex<Vec<RegisteredHandler>>>,
-    peer_refs: Arc<RwLock<HashMap<i64, PeerRef>>>,
     console: Arc<dyn BotConsole>,
     stop_tx: watch::Sender<bool>,
     timer_hub: Arc<TimerHub>,
     storage: crate::infrastructure::lua::storage::BotStorage,
-    sticker_cache: crate::infrastructure::lua::stickers::StickerCache,
 ) -> Result<(), ScriptError> {
     let ox_table = lua.create_table().map_err(ScriptError::LuaError)?;
 
@@ -1022,52 +1024,37 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_message(chat_id, text, [options_or_delay]) OR ox.send_message { ... }
-    let client_clone = client.clone();
-    let send_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let send_msg_fn = lua
         .create_async_function(
             move |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&send_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, text, opts) = parse_send_message_args(arg1, arg2, arg3)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    let input_msg = build_input_message(&text, opts.parse_mode.as_deref());
-
-                    invoke_send_message(&client, peer_ref, input_msg).await?;
+                    b.send_message(chat_id, &text, None, opts.parse_mode.as_deref(), opts.delay)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
         )
         .map_err(ScriptError::LuaError)?;
-
     ox_table
         .set("send_message", send_msg_fn)
         .map_err(ScriptError::LuaError)?;
 
     // ox.click_button(chat_id, message_id, data) OR ox.click_button { ... }
-    let client_clone = client.clone();
-    let click_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let click_btn_fn = lua
         .create_async_function(
             move |lua_ctx, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&click_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, message_id, data) = parse_click_button_args(arg1, arg2, arg3)?;
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    let input_peer = tl::enums::InputPeer::from(&peer_ref);
-                    let req = tl::functions::messages::GetBotCallbackAnswer {
-                        game: false,
-                        peer: input_peer,
-                        msg_id: message_id,
-                        data: Some(data.into_bytes()),
-                        password: None,
-                    };
-                    let answer = invoke_with_flood_wait(&client, &req).await?;
-                    let tl::enums::messages::BotCallbackAnswer::Answer(ans) = answer;
+                    let ans = b
+                        .click_button(chat_id, message_id, data.as_bytes(), None, None)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
 
                     let res = lua_ctx.create_table()?;
                     res.set("alert", ans.alert)?;
@@ -1083,29 +1070,23 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.edit_message(chat_id, message_id, new_text, [options]) OR ox.edit_message { ... }
-    let client_clone = client.clone();
-    let edit_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let edit_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&edit_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, message_id, new_text, opts) =
                         parse_edit_message_args(a1, a2, a3, a4)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    let input_msg = build_input_message(&new_text, opts.parse_mode.as_deref());
-
-                    tokio::time::timeout(
-                        NETWORK_TIMEOUT,
-                        client.edit_message(peer_ref, message_id, input_msg),
+                    b.edit_message(
+                        chat_id,
+                        message_id,
+                        &new_text,
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
                     )
                     .await
-                    .map_err(|_| mlua::Error::RuntimeError("Edit message timed out".into()))?
-                    .map_err(|e| mlua::Error::RuntimeError(format!("Edit message error: {e}")))?;
-
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1116,25 +1097,16 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.delete_message(chat_id, message_id_or_table, [delay]) OR ox.delete_message { ... }
-    let client_clone = client.clone();
-    let del_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let del_fn = lua
         .create_async_function(
             move |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&del_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, ids, delay) = parse_delete_message_args(arg1, arg2, arg3)?;
-                    apply_optional_delay(delay).await;
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    tokio::time::timeout(NETWORK_TIMEOUT, client.delete_messages(peer_ref, &ids))
+                    b.delete_messages(chat_id, &ids, delay)
                         .await
-                        .map_err(|_| mlua::Error::RuntimeError("Delete messages timed out".into()))?
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(format!("Delete messages error: {e}"))
-                        })?;
-
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1145,26 +1117,16 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.react(chat_id, message_id, emoji, [delay]) OR ox.react { ... }
-    let client_clone = client.clone();
-    let react_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let react_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&react_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, message_id, emoji, delay) = parse_react_args(a1, a2, a3, a4)?;
-                    apply_optional_delay(delay).await;
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    tokio::time::timeout(
-                        NETWORK_TIMEOUT,
-                        client.send_reactions(peer_ref, message_id, emoji.as_str()),
-                    )
-                    .await
-                    .map_err(|_| mlua::Error::RuntimeError("Send reaction timed out".into()))?
-                    .map_err(|e| mlua::Error::RuntimeError(format!("Send reaction error: {e}")))?;
-
+                    b.send_reaction(chat_id, message_id, &emoji, delay)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1175,25 +1137,16 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.pin_message(chat_id, message_id, [delay]) OR ox.pin_message { ... }
-    let client_clone = client.clone();
-    let pin_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let pin_fn = lua
         .create_async_function(
             move |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&pin_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, message_id, delay) = parse_pin_args(arg1, arg2, arg3)?;
-                    apply_optional_delay(delay).await;
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    tokio::time::timeout(NETWORK_TIMEOUT, client.pin_message(peer_ref, message_id))
+                    b.pin_message(chat_id, message_id, false, delay)
                         .await
-                        .map_err(|_| mlua::Error::RuntimeError("Pin message timed out".into()))?
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(format!("Pin message error: {e}"))
-                        })?;
-
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1203,29 +1156,44 @@ pub fn register_ox_table(
         .set("pin_message", pin_fn)
         .map_err(ScriptError::LuaError)?;
 
+    // ox.unpin_message(chat_id, message_id)
+    let b = Arc::clone(&backend);
+    let unpin_fn = lua
+        .create_async_function(move |_, (chat_id, message_id): (i64, i32)| {
+            let b = Arc::clone(&b);
+            async move {
+                b.unpin_message(chat_id, message_id)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    ox_table
+        .set("unpin_message", unpin_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // ox.is_simulator() -> bool
+    let b = Arc::clone(&backend);
+    let is_sim_fn = lua
+        .create_function(move |_, ()| Ok(b.is_simulator()))
+        .map_err(ScriptError::LuaError)?;
+    ox_table
+        .set("is_simulator", is_sim_fn)
+        .map_err(ScriptError::LuaError)?;
+
     // ox.forward_message(to_chat_id, from_chat_id, message_id) OR ox.forward_message { ... }
-    let client_clone = client.clone();
-    let fwd_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let fwd_fn = lua
         .create_async_function(
             move |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&fwd_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (to_chat_id, from_chat_id, message_id) =
                         parse_forward_args(arg1, arg2, arg3)?;
-                    let to_peer = resolve_peer_ref(&client, &peer_refs, to_chat_id).await?;
-                    let from_peer = resolve_peer_ref(&client, &peer_refs, from_chat_id).await?;
-                    tokio::time::timeout(
-                        NETWORK_TIMEOUT,
-                        client.forward_messages(to_peer, &[message_id], from_peer),
-                    )
-                    .await
-                    .map_err(|_| mlua::Error::RuntimeError("Forward messages timed out".into()))?
-                    .map_err(|e| {
-                        mlua::Error::RuntimeError(format!("Forward messages error: {e}"))
-                    })?;
-
+                    b.forward_messages(to_chat_id, from_chat_id, &[message_id], None)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1236,37 +1204,25 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_image(chat_id, path, [caption], [options]) OR ox.send_image { ... }
-    let client_clone = client.clone();
-    let image_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let send_image_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&image_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, path, caption, opts) =
                         parse_media_send_args("send_image", a1, a2, a3, a4)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, client.upload_file(&path))
-                        .await
-                        .map_err(|_| {
-                            mlua::Error::RuntimeError("Telegram upload file timed out".into())
-                        })?
-                        .map_err(|error| {
-                            mlua::Error::RuntimeError(format!(
-                                "Failed to upload image '{path}': {error}"
-                            ))
-                        })?;
-
-                    let message = if let Some(c) = caption {
-                        build_input_message(&c, opts.parse_mode.as_deref()).photo(uploaded)
-                    } else {
-                        InputMessage::new().photo(uploaded)
-                    };
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    invoke_send_message(&client, peer_ref, message).await?;
+                    b.send_media(
+                        chat_id,
+                        "image",
+                        &path,
+                        caption.as_deref(),
+                        None,
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
+                    )
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1277,33 +1233,25 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_document(chat_id, path, [caption], [options]) OR ox.send_document { ... }
-    let client_clone = client.clone();
-    let doc_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let send_doc_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&doc_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, path, caption, opts) =
                         parse_media_send_args("send_document", a1, a2, a3, a4)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, client.upload_file(&path))
-                        .await
-                        .map_err(|_| mlua::Error::RuntimeError("Upload document timed out".into()))?
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(format!("Upload document error: {e}"))
-                        })?;
-
-                    let msg = if let Some(c) = caption {
-                        build_input_message(&c, opts.parse_mode.as_deref()).document(uploaded)
-                    } else {
-                        InputMessage::new().document(uploaded)
-                    };
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    invoke_send_message(&client, peer_ref, msg).await?;
+                    b.send_media(
+                        chat_id,
+                        "document",
+                        &path,
+                        caption.as_deref(),
+                        None,
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
+                    )
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1314,33 +1262,25 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_audio(chat_id, path, [caption], [options]) OR ox.send_audio { ... }
-    let client_clone = client.clone();
-    let audio_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let send_audio_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&audio_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, path, caption, opts) =
                         parse_media_send_args("send_audio", a1, a2, a3, a4)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, client.upload_file(&path))
-                        .await
-                        .map_err(|_| mlua::Error::RuntimeError("Upload audio timed out".into()))?
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(format!("Upload audio error: {e}"))
-                        })?;
-
-                    let msg = if let Some(c) = caption {
-                        build_input_message(&c, opts.parse_mode.as_deref()).file(uploaded)
-                    } else {
-                        InputMessage::new().file(uploaded)
-                    };
-
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    invoke_send_message(&client, peer_ref, msg).await?;
+                    b.send_media(
+                        chat_id,
+                        "audio",
+                        &path,
+                        caption.as_deref(),
+                        None,
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
+                    )
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1351,28 +1291,17 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_voice(chat_id, path, [delay]) OR ox.send_voice { ... }
-    let client_clone = client.clone();
-    let voice_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let send_voice_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&voice_peer_refs);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, path, _, opts) =
                         parse_media_send_args("send_voice", a1, a2, None, a3)?;
-                    apply_optional_delay(opts.delay).await;
-
-                    let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, client.upload_file(&path))
+                    b.send_media(chat_id, "voice", &path, None, None, None, opts.delay)
                         .await
-                        .map_err(|_| mlua::Error::RuntimeError("Upload voice timed out".into()))?
-                        .map_err(|e| {
-                            mlua::Error::RuntimeError(format!("Upload voice error: {e}"))
-                        })?;
-
-                    let msg = InputMessage::new().file(uploaded).mime_type("audio/ogg");
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    invoke_send_message(&client, peer_ref, msg).await?;
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1383,25 +1312,19 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_sticker(chat_id, target, [sub_or_delay], [delay]) OR ox.send_sticker { ... }
-    let client_clone = client.clone();
-    let sticker_peer_refs = Arc::clone(&peer_refs);
-    let sticker_cache_clone = Arc::clone(&sticker_cache);
+    let b = Arc::clone(&backend);
     let send_sticker_fn = lua
         .create_async_function(
             move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
-                let client = client_clone.clone();
-                let peer_refs = Arc::clone(&sticker_peer_refs);
-                let cache = Arc::clone(&sticker_cache_clone);
+                let b = Arc::clone(&b);
                 async move {
                     let (chat_id, target, delay) =
                         crate::infrastructure::lua::stickers::parse_send_sticker_args(
                             a1, a2, a3, a4,
                         )?;
-                    let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                    crate::infrastructure::lua::stickers::resolve_and_send_sticker(
-                        &client, peer_ref, &target, None, delay, &cache,
-                    )
-                    .await?;
+                    b.send_sticker(chat_id, &target, None, delay)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
                 }
             },
@@ -1412,27 +1335,65 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
 
     // ox.send_typing(chat_id)
-    let client_clone = client.clone();
-    let typing_peer_refs = Arc::clone(&peer_refs);
+    let b = Arc::clone(&backend);
     let typing_fn = lua
         .create_async_function(move |_, chat_id: i64| {
-            let client = client_clone.clone();
-            let peer_refs = Arc::clone(&typing_peer_refs);
+            let b = Arc::clone(&b);
             async move {
-                let peer_ref = resolve_peer_ref(&client, &peer_refs, chat_id).await?;
-                let input_peer = tl::enums::InputPeer::from(&peer_ref);
-                let req = tl::functions::messages::SetTyping {
-                    peer: input_peer,
-                    top_msg_id: None,
-                    action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                };
-                let _ = invoke_with_flood_wait(&client, &req).await;
+                b.send_typing(chat_id)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 Ok(())
             }
         })
         .map_err(ScriptError::LuaError)?;
     ox_table
         .set("send_typing", typing_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // ox.get_me()
+    let b = Arc::clone(&backend);
+    let get_me_fn = lua
+        .create_async_function(move |lua_ctx, ()| {
+            let b = Arc::clone(&b);
+            async move {
+                let me = b
+                    .get_me()
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let tbl = lua_ctx.create_table()?;
+                tbl.set("id", me.id)?;
+                tbl.set("first_name", me.first_name)?;
+                tbl.set("username", me.username)?;
+                tbl.set("phone", me.phone)?;
+                Ok(tbl)
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    ox_table
+        .set("get_me", get_me_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // ox.get_chat(chat_id)
+    let b = Arc::clone(&backend);
+    let get_chat_fn = lua
+        .create_async_function(move |lua_ctx, chat_id: i64| {
+            let b = Arc::clone(&b);
+            async move {
+                let chat = b
+                    .get_chat(chat_id)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let tbl = lua_ctx.create_table()?;
+                tbl.set("id", chat.id)?;
+                tbl.set("name", chat.name)?;
+                tbl.set("type", chat.chat_type)?;
+                Ok(tbl)
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    ox_table
+        .set("get_chat", get_chat_fn)
         .map_err(ScriptError::LuaError)?;
 
     // ox.set_interval(seconds, callback)
@@ -1692,4 +1653,487 @@ pub fn register_ox_table(
     globals.set("ox", ox_table).map_err(ScriptError::LuaError)?;
 
     Ok(())
+}
+
+/// Helper to check whether a Lua value represents an event table.
+pub fn is_event_table(val: &Value) -> bool {
+    if let Value::Table(t) = val {
+        t.contains_key("incoming").unwrap_or(false) && t.contains_key("chat_id").unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+/// Helper to shift Lua arguments when invoked with colon notation `event:method(...)`.
+pub fn shift_event_args(
+    a1: Value,
+    a2: Option<Value>,
+    a3: Option<Value>,
+) -> (Value, Option<Value>, Option<Value>) {
+    if is_event_table(&a1) {
+        (a2.unwrap_or(Value::Nil), a3, None)
+    } else {
+        (a1, a2, a3)
+    }
+}
+
+/// Helper to convert optional Lua number/integer to f64.
+pub fn value_to_f64(val: Option<Value>) -> Option<f64> {
+    match val {
+        Some(Value::Number(n)) => Some(n),
+        Some(Value::Integer(i)) => Some(i as f64),
+        _ => None,
+    }
+}
+
+/// Constructs the Lua event table and binds helper methods.
+#[allow(clippy::too_many_arguments)]
+pub fn create_event_table(
+    lua: &Lua,
+    backend: Arc<dyn TelegramBackend>,
+    message_id: i32,
+    text: &str,
+    chat_id: i64,
+    sender_id: i64,
+    incoming: bool,
+    outgoing: bool,
+    chat_type: ChatType,
+    markup: &MessageMarkup,
+    match_result: &FilterMatchResult,
+) -> Result<Table, OxideError> {
+    let event_table = lua.create_table().map_err(ScriptError::LuaError)?;
+
+    event_table
+        .set("id", message_id)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("message_id", message_id)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("text", text)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("chat_id", chat_id)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("sender_id", sender_id)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("incoming", incoming)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("outgoing", outgoing)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("is_private", chat_type == ChatType::Private)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("is_group", chat_type == ChatType::Group)
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("is_channel", chat_type == ChatType::Channel)
+        .map_err(ScriptError::LuaError)?;
+
+    // Regex matches and named captures
+    let matches_table = lua.create_table().map_err(ScriptError::LuaError)?;
+    for (i, m) in match_result.matches.iter().enumerate() {
+        matches_table
+            .raw_set(i + 1, m.clone())
+            .map_err(ScriptError::LuaError)?;
+    }
+    for (k, v) in &match_result.captures {
+        matches_table
+            .raw_set(k.as_str(), v.clone())
+            .map_err(ScriptError::LuaError)?;
+    }
+    event_table
+        .set("matches", matches_table.clone())
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("captures", matches_table)
+        .map_err(ScriptError::LuaError)?;
+
+    // Parsed inline/reply buttons
+    let buttons_table = markup_to_lua_table(lua, markup).map_err(ScriptError::LuaError)?;
+    event_table
+        .set("buttons", buttons_table)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.reply(reply_text, [options_or_delay]) OR event:reply { text = ..., delay = ... }
+    let b = Arc::clone(&backend);
+    let reply_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (arg1, opt_val, _) = shift_event_args(a1, a2, a3);
+                    let (reply_text, opts) = if let Value::Table(ref t) = arg1 {
+                        if t.contains_key("text")? || t.contains_key("message")? {
+                            let text: String = t
+                                .get("text")
+                                .or_else(|_| t.get("message"))
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let delay: Option<f64> = t.get("delay").ok();
+                            let parse_mode: Option<String> = t.get("parse_mode").ok();
+                            (text, MessageOptions { delay, parse_mode })
+                        } else {
+                            return Err(mlua::Error::RuntimeError(
+                                "reply named table requires 'text'".into(),
+                            ));
+                        }
+                    } else {
+                        let text = match arg1 {
+                            Value::String(s) => s.to_str()?.to_string(),
+                            Value::Integer(i) => i.to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "reply expects text message or table".into(),
+                                ));
+                            }
+                        };
+                        let opts = parse_message_options(opt_val)?;
+                        (text, opts)
+                    };
+
+                    b.send_message(
+                        chat_id,
+                        &reply_text,
+                        Some(message_id),
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
+                    )
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+
+                    let clean = reply_text.replace(['\r', '\n'], " ");
+                    let snippet = if clean.chars().count() > 40 {
+                        let s: String = clean.chars().take(40).collect();
+                        format!("{s}...")
+                    } else {
+                        clean
+                    };
+                    tracing::info!(target: "oxidegram", "[REPLY] [{chat_id}] \"{snippet}\"");
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("reply", reply_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.edit(new_text, [options_or_delay]) OR event:edit { text = ..., delay = ... }
+    let b = Arc::clone(&backend);
+    let edit_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (arg1, opt_val, _) = shift_event_args(a1, a2, a3);
+                    let (new_text, opts) = if let Value::Table(ref t) = arg1 {
+                        if t.contains_key("text")? || t.contains_key("message")? {
+                            let text: String = t
+                                .get("text")
+                                .or_else(|_| t.get("message"))
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let delay: Option<f64> = t.get("delay").ok();
+                            let parse_mode: Option<String> = t.get("parse_mode").ok();
+                            (text, MessageOptions { delay, parse_mode })
+                        } else {
+                            return Err(mlua::Error::RuntimeError(
+                                "edit named table requires 'text'".into(),
+                            ));
+                        }
+                    } else {
+                        let text = match arg1 {
+                            Value::String(s) => s.to_str()?.to_string(),
+                            Value::Integer(i) => i.to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "edit expects new text as first argument".into(),
+                                ));
+                            }
+                        };
+                        let opts = parse_message_options(opt_val)?;
+                        (text, opts)
+                    };
+
+                    b.edit_message(
+                        chat_id,
+                        message_id,
+                        &new_text,
+                        opts.parse_mode.as_deref(),
+                        opts.delay,
+                    )
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("edit", edit_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.delete([delay]) OR event:delete { delay = ... }
+    let b = Arc::clone(&backend);
+    let delete_fn = lua
+        .create_async_function(move |_, (a1, a2): (Option<Value>, Option<Value>)| {
+            let b = Arc::clone(&b);
+            async move {
+                let delay = if a1.as_ref().map(is_event_table).unwrap_or(false) {
+                    if let Some(Value::Table(ref t)) = a2 {
+                        t.get::<Option<f64>>("delay").unwrap_or(None)
+                    } else {
+                        value_to_f64(a2)
+                    }
+                } else if let Some(Value::Table(ref t)) = a1 {
+                    t.get::<Option<f64>>("delay").unwrap_or(None)
+                } else {
+                    value_to_f64(a1)
+                };
+
+                b.delete_messages(chat_id, &[message_id], delay)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("delete", delete_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.react(emoji, [delay]) OR event:react { emoji = ..., delay = ... }
+    let b = Arc::clone(&backend);
+    let react_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (arg1, delay_val, _) = shift_event_args(a1, a2, a3);
+                    let (emoji, delay) = if let Value::Table(ref t) = arg1 {
+                        let e: String = t
+                            .get("reaction")
+                            .or_else(|_| t.get("emoji"))
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        let d: Option<f64> = t.get("delay").ok();
+                        (e, d)
+                    } else {
+                        let e = match arg1 {
+                            Value::String(s) => s.to_str()?.to_string(),
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "react expects emoji string or table".into(),
+                                ));
+                            }
+                        };
+                        (e, value_to_f64(delay_val))
+                    };
+
+                    b.send_reaction(chat_id, message_id, &emoji, delay)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("react", react_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.pin([delay]) OR event:pin { delay = ... }
+    let b = Arc::clone(&backend);
+    let pin_fn = lua
+        .create_async_function(move |_, (a1, a2): (Option<Value>, Option<Value>)| {
+            let b = Arc::clone(&b);
+            async move {
+                let delay = if a1.as_ref().map(is_event_table).unwrap_or(false) {
+                    if let Some(Value::Table(ref t)) = a2 {
+                        t.get::<Option<f64>>("delay").unwrap_or(None)
+                    } else {
+                        value_to_f64(a2)
+                    }
+                } else if let Some(Value::Table(ref t)) = a1 {
+                    t.get::<Option<f64>>("delay").unwrap_or(None)
+                } else {
+                    value_to_f64(a1)
+                };
+
+                b.pin_message(chat_id, message_id, false, delay)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("pin", pin_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.unpin() OR event:unpin()
+    let b = Arc::clone(&backend);
+    let unpin_fn = lua
+        .create_async_function(move |_, ()| {
+            let b = Arc::clone(&b);
+            async move {
+                b.unpin_message(chat_id, message_id)
+                    .await
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("unpin", unpin_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.click(query_or_index, [delay]) / event.click_button
+    let b = Arc::clone(&backend);
+    let markup_click = markup.clone();
+    let click_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                let markup = markup_click.clone();
+                async move {
+                    let (arg1, delay_val, _) = shift_event_args(a1, a2, a3);
+                    let (query_val, explicit_data, delay) = if let Value::Table(ref t) = arg1 {
+                        let explicit_d: Option<String> = t.get("data").ok();
+                        let q: Value = t
+                            .get("query")
+                            .or_else(|_| t.get("text"))
+                            .or_else(|_| t.get("index"))
+                            .or_else(|_| t.get("data"))
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        let d: Option<f64> = t.get("delay").ok();
+                        (q, explicit_d, d)
+                    } else {
+                        (arg1, None, value_to_f64(delay_val))
+                    };
+
+                    // 1. If explicit callback data was provided:
+                    if let Some(ref data_str) = explicit_data {
+                        tracing::info!(target: "oxidegram", "[ACT] Sending inline callback data directly: \"{}\"", data_str);
+                        let ans = b
+                            .click_button(chat_id, message_id, data_str.as_bytes(), None, delay)
+                            .await
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        return Ok(ans.message.unwrap_or_default());
+                    }
+
+                    let btn = match &query_val {
+                        Value::Integer(i) if *i >= 1 => markup.flat_button_at((*i - 1) as usize),
+                        Value::Number(n) if *n >= 1.0 => markup.flat_button_at((*n as usize) - 1),
+                        Value::String(s) => {
+                            let query_str = s
+                                .to_str()
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            markup.find_button(&query_str).map(|(_, _, b)| b)
+                        }
+                        _ => {
+                            return Err(mlua::Error::RuntimeError(
+                                "click expects button text, callback data, or 1-based index".into(),
+                            ));
+                        }
+                    };
+
+                    if let Some(button) = btn {
+                        tracing::info!(target: "oxidegram", "[ACT] Clicked button: \"{}\"", button.text);
+                        match &button.kind {
+                            ButtonKind::Callback(data) => {
+                                let ans = b
+                                    .click_button(
+                                        chat_id,
+                                        message_id,
+                                        data,
+                                        Some(&button.text),
+                                        delay,
+                                    )
+                                    .await
+                                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                                Ok(ans.message.unwrap_or_default())
+                            }
+                            ButtonKind::Url(url) => Ok(url.clone()),
+                            ButtonKind::Text => {
+                                b.send_message(chat_id, &button.text, None, None, delay)
+                                    .await
+                                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                                Ok(button.text.clone())
+                            }
+                            _ => Ok(String::new()),
+                        }
+                    } else if let Value::String(s) = query_val {
+                        let text = s
+                            .to_str()
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+                            .to_string();
+
+                        if text.starts_with('{')
+                            || text.starts_with("cb:")
+                            || text.contains("\"com\"")
+                            || text.contains("\"data\"")
+                        {
+                            tracing::info!(target: "oxidegram", "[ACT] Sending inline callback data directly: \"{}\"", text);
+                            let ans = b
+                                .click_button(chat_id, message_id, text.as_bytes(), None, delay)
+                                .await
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            return Ok(ans.message.unwrap_or_default());
+                        }
+
+                        tracing::info!(target: "oxidegram", "[ACT] Pressed reply button: \"{}\"", text);
+                        b.send_message(chat_id, &text, None, None, delay)
+                            .await
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(text)
+                    } else {
+                        Err(mlua::Error::RuntimeError(
+                            "Button not found on message".into(),
+                        ))
+                    }
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("click", click_fn.clone())
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("click_button", click_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    // event.reply_sticker(target, [sub_or_delay], [delay]) OR event:reply_sticker { ... }
+    let b = Arc::clone(&backend);
+    let reply_sticker_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3, a4): (Value, Option<Value>, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (arg1, arg2, arg3) = if is_event_table(&a1) {
+                        (a2.unwrap_or(Value::Nil), a3, a4)
+                    } else {
+                        (a1, a2, a3)
+                    };
+                    let (target, delay) =
+                        crate::infrastructure::lua::stickers::parse_reply_sticker_args(
+                            arg1, arg2, arg3,
+                        )?;
+                    b.send_sticker(chat_id, &target, Some(message_id), delay)
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("reply_sticker", reply_sticker_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    Ok(event_table)
 }

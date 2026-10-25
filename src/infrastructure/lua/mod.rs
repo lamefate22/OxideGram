@@ -1,6 +1,7 @@
 //! Lua runtime and scripting infrastructure for OxideGram.
 
 pub mod api;
+pub mod backend;
 pub mod buttons;
 pub mod filters;
 pub mod flow;

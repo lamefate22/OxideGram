@@ -74,10 +74,9 @@ impl BotStorage {
                 .map_err(|e| format!("JSON serialize error: {e}"))?
         };
 
-        let temp_path = self.file_path.with_extension(format!(
-            "tmp.{}",
-            rand::random::<u64>()
-        ));
+        let temp_path = self
+            .file_path
+            .with_extension(format!("tmp.{}", rand::random::<u64>()));
 
         let write_res = tokio::time::timeout(IO_TIMEOUT, tokio::fs::write(&temp_path, &json)).await;
         match write_res {
@@ -293,10 +292,8 @@ pub fn register_storage_api(
                 let mut guard = store.data.write().await;
                 guard.remove(&key).is_some()
             };
-            if removed {
-                if let Err(e) = store.flush().await {
-                    warn!(error = %e, "Failed to flush bot storage after delete");
-                }
+            if removed && let Err(e) = store.flush().await {
+                warn!(error = %e, "Failed to flush bot storage after delete");
             }
             Ok(removed)
         }

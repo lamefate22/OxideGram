@@ -330,10 +330,13 @@ impl LuaBotRunner {
         message: grammers_client::update::Message,
         stop_rx: &watch::Receiver<bool>,
     ) -> Result<(), OxideError> {
-        let handlers = self.message_handlers.lock().await;
-        if handlers.is_empty() {
-            return Ok(());
-        }
+        let handlers_snapshot: Vec<RegisteredHandler> = {
+            let handlers = self.message_handlers.lock().await;
+            if handlers.is_empty() {
+                return Ok(());
+            }
+            handlers.clone()
+        };
 
         let text = message.text().to_string();
         let Some(chat_id) = message.peer_id().bare_id() else {
@@ -417,19 +420,23 @@ impl LuaBotRunner {
                 .unwrap_or_default(),
         };
 
-        for item in handlers.iter() {
-            let match_result = if let Some(ref filter) = item.filter {
-                match filter.match_context(&context) {
-                    Some(res) => res,
-                    None => {
-                        debug!(chat_id, sender_id, "Lua message filter did not match");
-                        continue;
-                    }
+        let matching_handlers: Vec<(&RegisteredHandler, FilterMatchResult)> = handlers_snapshot
+            .iter()
+            .filter_map(|item| {
+                if let Some(ref filter) = item.filter {
+                    filter.match_context(&context).map(|res| (item, res))
+                } else {
+                    Some((item, FilterMatchResult::default()))
                 }
-            } else {
-                FilterMatchResult::default()
-            };
+            })
+            .collect();
 
+        if matching_handlers.is_empty() {
+            debug!(chat_id, sender_id, "No Lua message filters matched");
+            return Ok(());
+        }
+
+        for (item, match_result) in matching_handlers {
             let event_table = self.create_event_table(
                 &message,
                 &text,

@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock, watch};
 
 /// Registered message handler containing callback key and optional filter.
+#[derive(Clone)]
 pub struct RegisteredHandler {
-    pub callback_key: RegistryKey,
+    pub callback_key: Arc<RegistryKey>,
     pub filter: Option<MessageFilter>,
 }
 
@@ -1672,7 +1673,7 @@ pub fn register_ox_table(
                     )
                 })?
                 .push(RegisteredHandler {
-                    callback_key: key,
+                    callback_key: Arc::new(key),
                     filter,
                 });
             Ok(())

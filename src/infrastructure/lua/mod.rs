@@ -217,9 +217,7 @@ mod tests {
         let key = lua.create_registry_value(func).unwrap();
 
         // Add timeout of 50ms
-        let _id = hub
-            .add_timer(key, std::time::Duration::from_millis(50), false)
-            .await;
+        let _id = hub.add_timer(key, std::time::Duration::from_millis(50), false);
 
         let res = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
         assert!(res.is_ok());
@@ -227,11 +225,9 @@ mod tests {
         // Test cancellation
         let func2 = lua.create_function(|_, ()| Ok(())).unwrap();
         let key2 = lua.create_registry_value(func2).unwrap();
-        let id2 = hub
-            .add_timer(key2, std::time::Duration::from_millis(200), true)
-            .await;
+        let id2 = hub.add_timer(key2, std::time::Duration::from_millis(200), true);
 
-        let cleared = hub.clear_timer(id2).await;
+        let cleared = hub.clear_timer(id2);
         assert!(cleared);
 
         // Ensure no events arrive for canceled timer

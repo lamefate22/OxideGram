@@ -137,7 +137,7 @@ impl LuaBotRunner {
             })?;
 
         // Cancel existing timers and flush channel
-        self.timer_hub.cancel_all().await;
+        self.timer_hub.cancel_all();
         while self.timer_rx.try_recv().is_ok() {}
         self.message_handlers.lock().await.clear();
 
@@ -318,7 +318,7 @@ impl LuaBotRunner {
             }
         }
 
-        self.timer_hub.cancel_all().await;
+        self.timer_hub.cancel_all();
         self.stop_tx.send_replace(true);
         let _ = reader_handle.await;
         Ok(())

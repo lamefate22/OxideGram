@@ -66,7 +66,7 @@ impl BotStorage {
         }
     }
 
-    /// Persists the current in-memory state to disk as pretty JSON.
+    /// Persists the current in-memory state to disk as pretty JSON atomically.
     pub async fn flush(&self) -> Result<(), String> {
         let json = {
             let guard = self.data.read().await;
@@ -74,10 +74,28 @@ impl BotStorage {
                 .map_err(|e| format!("JSON serialize error: {e}"))?
         };
 
-        tokio::time::timeout(IO_TIMEOUT, tokio::fs::write(&self.file_path, json))
+        let temp_path = self.file_path.with_extension(format!(
+            "tmp.{}",
+            rand::random::<u64>()
+        ));
+
+        let write_res = tokio::time::timeout(IO_TIMEOUT, tokio::fs::write(&temp_path, &json)).await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(format!("Failed to write bot storage temp file: {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err("Writing bot storage temp file timed out".to_string());
+            }
+        }
+
+        tokio::time::timeout(IO_TIMEOUT, tokio::fs::rename(&temp_path, &self.file_path))
             .await
-            .map_err(|_| "Writing bot storage timed out".to_string())?
-            .map_err(|e| format!("Failed to write bot storage file: {e}"))?;
+            .map_err(|_| "Renaming bot storage file timed out".to_string())?
+            .map_err(|e| format!("Failed to rename bot storage file: {e}"))?;
 
         Ok(())
     }
@@ -276,7 +294,9 @@ pub fn register_storage_api(
                 guard.remove(&key).is_some()
             };
             if removed {
-                let _ = store.flush().await;
+                if let Err(e) = store.flush().await {
+                    warn!(error = %e, "Failed to flush bot storage after delete");
+                }
             }
             Ok(removed)
         }
@@ -299,7 +319,7 @@ pub fn register_storage_api(
     storage_table.set("all", all_fn)?;
 
     // ox.storage.clear()
-    let store_clear = storage;
+    let store_clear = storage.clone();
     let clear_fn = lua.create_async_function(move |_, _: Option<Value>| {
         let store = store_clear.clone();
         async move {
@@ -307,11 +327,29 @@ pub fn register_storage_api(
                 let mut guard = store.data.write().await;
                 guard.clear();
             }
-            let _ = store.flush().await;
+            if let Err(e) = store.flush().await {
+                warn!(error = %e, "Failed to flush bot storage after clear");
+            }
             Ok(())
         }
     })?;
     storage_table.set("clear", clear_fn)?;
+
+    // ox.storage.flush()
+    let store_flush = storage;
+    let flush_fn = lua.create_async_function(move |_, _: Option<Value>| {
+        let store = store_flush.clone();
+        async move {
+            match store.flush().await {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    warn!(error = %e, "Failed to flush bot storage");
+                    Ok(false)
+                }
+            }
+        }
+    })?;
+    storage_table.set("flush", flush_fn)?;
 
     ox_table.set("storage", storage_table)?;
     Ok(())
@@ -391,6 +429,7 @@ mod tests {
             assert(ox.storage:delete("score") == true)
             assert(ox.storage:has("score") == false)
             ox.storage:set("a", 1)
+            assert(ox.storage:flush() == true)
             ox.storage:clear()
             assert(ox.storage:has("a") == false)
             return true

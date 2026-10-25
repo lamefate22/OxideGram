@@ -21,11 +21,66 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+/// RAII guard that ensures unencrypted temporary SQLite session files
+/// (.session, .session-wal, .session-shm) are removed from disk when dropped,
+/// unless explicitly disarmed after successful encrypted persistence.
+pub struct SessionFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl SessionFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Disarms the guard when files have already been securely persisted and cleaned up.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Cleans up the session file and SQLite auxiliary files (WAL, SHM) synchronously with retry.
+    pub fn cleanup_sync(path: &Path) {
+        let mut attempts = 0;
+        while path.exists() && attempts < 5 {
+            match std::fs::remove_file(path) {
+                Ok(()) => break,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts == 5 {
+                        warn!(path = %path.display(), error = %e, "Failed to remove plaintext session file after retries");
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let shm = path.with_extension("session-shm");
+        if shm.exists() {
+            let _ = std::fs::remove_file(&shm);
+        }
+        let wal = path.with_extension("session-wal");
+        if wal.exists() {
+            let _ = std::fs::remove_file(&wal);
+        }
+    }
+}
+
+impl Drop for SessionFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            warn!(path = %self.path.display(), "SessionFileGuard dropped while armed; cleaning up plaintext session files");
+            Self::cleanup_sync(&self.path);
+        }
+    }
+}
+
 pub struct AuthenticatedClient {
     pub client: Client,
     pub updates: mpsc::Receiver<UpdatesLike>,
     pub phone: String,
     pub session_password: Option<String>,
+    pub session_guard: Option<SessionFileGuard>,
 }
 
 pub struct PendingLogin {
@@ -36,6 +91,7 @@ pub struct PendingLogin {
     api_hash: String,
     phone: String,
     updates: mpsc::Receiver<UpdatesLike>,
+    session_guard: Option<SessionFileGuard>,
 }
 
 #[derive(Default)]
@@ -81,11 +137,7 @@ impl GrammersAuthGateway {
             info!(phone = %PhoneNumber::new(phone).masked(), "Persisted and re-encrypted session to repository");
 
             // Clean up plaintext SQLite file and temporary WAL/SHM files
-            let _ = tokio::time::timeout(IO_TIMEOUT, tokio::fs::remove_file(&path)).await;
-            let shm = path.with_extension("session-shm");
-            let _ = tokio::time::timeout(IO_TIMEOUT, tokio::fs::remove_file(shm)).await;
-            let wal = path.with_extension("session-wal");
-            let _ = tokio::time::timeout(IO_TIMEOUT, tokio::fs::remove_file(wal)).await;
+            SessionFileGuard::cleanup_sync(&path);
             info!(phone = %PhoneNumber::new(phone).masked(), "Cleaned up plaintext temporary session files");
         }
         Ok(())
@@ -152,6 +204,7 @@ impl SessionRestorer for GrammersAuthGateway {
             .await
             .map_err(|_| AuthError::Timeout("Write session file".to_string()))?
             .map_err(|error| AuthError::SessionStorage(error.to_string()))?;
+        let guard = SessionFileGuard::new(path.clone());
         let (client, updates) = connect_session(&path, session.api_id.raw()).await?;
         info!(phone = %PhoneNumber::new(phone).masked(), "Saved-session login completed");
         Ok(AuthenticatedClient {
@@ -159,6 +212,7 @@ impl SessionRestorer for GrammersAuthGateway {
             updates,
             phone: phone.to_string(),
             session_password: Some(password.to_string()),
+            session_guard: Some(guard),
         })
     }
 }
@@ -182,6 +236,7 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
                 .map_err(|_| AuthError::Timeout("Create session directory".to_string()))?
                 .map_err(|error| AuthError::SessionStorage(error.to_string()))?;
         }
+        let guard = SessionFileGuard::new(path.clone());
         let (client, updates) = connect_session(&path, api_id).await?;
         let token =
             tokio::time::timeout(NETWORK_TIMEOUT, client.request_login_code(phone, api_hash))
@@ -197,6 +252,7 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
             api_hash: api_hash.to_string(),
             phone: phone.to_string(),
             updates,
+            session_guard: Some(guard),
         })
     }
 
@@ -261,12 +317,63 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
         })
     }
 
-    fn complete(&self, pending: Self::PendingLogin, password: &str) -> Self::Connected {
+    fn complete(&self, mut pending: Self::PendingLogin, password: &str) -> Self::Connected {
         AuthenticatedClient {
             client: pending.client,
             updates: pending.updates,
             phone: pending.phone,
             session_password: Some(password.to_string()),
+            session_guard: pending.session_guard.take(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_session_file_guard_cleans_up_on_drop_when_armed() {
+        let temp_dir = std::env::temp_dir().join(format!("guard_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let session_file = temp_dir.join("test.session");
+        let wal_file = temp_dir.join("test.session-wal");
+        let shm_file = temp_dir.join("test.session-shm");
+
+        std::fs::write(&session_file, b"sqlite data").unwrap();
+        std::fs::write(&wal_file, b"wal data").unwrap();
+        std::fs::write(&shm_file, b"shm data").unwrap();
+
+        assert!(session_file.exists());
+        assert!(wal_file.exists());
+        assert!(shm_file.exists());
+
+        {
+            let _guard = SessionFileGuard::new(session_file.clone());
+            // Guard goes out of scope here
+        }
+
+        assert!(!session_file.exists());
+        assert!(!wal_file.exists());
+        assert!(!shm_file.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_session_file_guard_does_not_delete_when_disarmed() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("guard_disarm_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let session_file = temp_dir.join("test.session");
+        std::fs::write(&session_file, b"sqlite data").unwrap();
+
+        {
+            let mut guard = SessionFileGuard::new(session_file.clone());
+            guard.disarm();
+        }
+
+        assert!(session_file.exists());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

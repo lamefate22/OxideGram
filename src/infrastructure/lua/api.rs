@@ -11,7 +11,7 @@ use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock, watch};
 
 /// Registered message handler containing callback key and optional filter.
@@ -23,7 +23,7 @@ pub struct RegisteredHandler {
 /// Manager tracking active background interval and timeout timers.
 pub struct TimerHub {
     next_id: std::sync::atomic::AtomicU64,
-    cancel_txs: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    cancel_txs: StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
     event_tx: tokio::sync::mpsc::Sender<Arc<RegistryKey>>,
 }
 
@@ -31,13 +31,13 @@ impl TimerHub {
     pub fn new(event_tx: tokio::sync::mpsc::Sender<Arc<RegistryKey>>) -> Self {
         Self {
             next_id: std::sync::atomic::AtomicU64::new(1),
-            cancel_txs: Mutex::new(HashMap::new()),
+            cancel_txs: StdMutex::new(HashMap::new()),
             event_tx,
         }
     }
 
     /// Spawns a background timer and schedules callback execution via the runner queue.
-    pub async fn add_timer(
+    pub fn add_timer(
         &self,
         key: RegistryKey,
         duration: std::time::Duration,
@@ -47,7 +47,9 @@ impl TimerHub {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-        self.cancel_txs.lock().await.insert(id, cancel_tx);
+        if let Ok(mut lock) = self.cancel_txs.lock() {
+            lock.insert(id, cancel_tx);
+        }
 
         let event_tx = self.event_tx.clone();
         let key_arc = Arc::new(key);
@@ -79,20 +81,22 @@ impl TimerHub {
     }
 
     /// Cancels an active timer by identifier.
-    pub async fn clear_timer(&self, id: u64) -> bool {
-        if let Some(tx) = self.cancel_txs.lock().await.remove(&id) {
+    pub fn clear_timer(&self, id: u64) -> bool {
+        if let Ok(mut lock) = self.cancel_txs.lock()
+            && let Some(tx) = lock.remove(&id)
+        {
             let _ = tx.send(());
-            true
-        } else {
-            false
+            return true;
         }
+        false
     }
 
     /// Cancels all active timers.
-    pub async fn cancel_all(&self) {
-        let mut map = self.cancel_txs.lock().await;
-        for (_, tx) in map.drain() {
-            let _ = tx.send(());
+    pub fn cancel_all(&self) {
+        if let Ok(mut lock) = self.cancel_txs.lock() {
+            for (_, tx) in lock.drain() {
+                let _ = tx.send(());
+            }
         }
     }
 }
@@ -1435,11 +1439,8 @@ pub fn register_ox_table(
     let set_interval_fn = lua
         .create_function(move |lua_ctx, (seconds, callback): (f64, Function)| {
             let key = lua_ctx.create_registry_value(callback)?;
-            let hub = Arc::clone(&timer_hub_clone);
             let duration = std::time::Duration::from_secs_f64(seconds.max(0.1));
-            let id = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(hub.add_timer(key, duration, true))
-            });
+            let id = timer_hub_clone.add_timer(key, duration, true);
             Ok(id)
         })
         .map_err(ScriptError::LuaError)?;
@@ -1452,11 +1453,8 @@ pub fn register_ox_table(
     let set_timeout_fn = lua
         .create_function(move |lua_ctx, (seconds, callback): (f64, Function)| {
             let key = lua_ctx.create_registry_value(callback)?;
-            let hub = Arc::clone(&timer_hub_clone);
             let duration = std::time::Duration::from_secs_f64(seconds.max(0.01));
-            let id = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(hub.add_timer(key, duration, false))
-            });
+            let id = timer_hub_clone.add_timer(key, duration, false);
             Ok(id)
         })
         .map_err(ScriptError::LuaError)?;
@@ -1468,10 +1466,7 @@ pub fn register_ox_table(
     let timer_hub_clone = Arc::clone(&timer_hub);
     let clear_timer_fn = lua
         .create_function(move |_, id: u64| {
-            let hub = Arc::clone(&timer_hub_clone);
-            let cleared = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(hub.clear_timer(id))
-            });
+            let cleared = timer_hub_clone.clear_timer(id);
             Ok(cleared)
         })
         .map_err(ScriptError::LuaError)?;

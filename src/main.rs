@@ -215,6 +215,7 @@ async fn run_single_bot(
         updates,
         phone,
         session_password,
+        mut session_guard,
     } = authenticated;
 
     let mut runner = LuaBotRunner::new(client, updates, console.clone())?;
@@ -225,10 +226,14 @@ async fn run_single_bot(
     ));
     let run_res = runner.run_event_loop().await;
 
-    if let Some(password) = session_password
-        && let Err(error) = telegram.persist_and_secure(&phone, &password, config).await
-    {
-        tracing::warn!(error = %error, "Failed to persist and secure encrypted session");
+    drop(runner);
+
+    if let Some(password) = session_password {
+        if let Err(error) = telegram.persist_and_secure(&phone, &password, config).await {
+            tracing::warn!(error = %error, "Failed to persist and secure encrypted session");
+        } else if let Some(ref mut guard) = session_guard {
+            guard.disarm();
+        }
     }
 
     run_res?;
@@ -296,7 +301,7 @@ async fn run_direct_bot(
     // 3. Unlock session credentials
     let password = key_provider.resolve_master_key().await?;
     console.print(&format!("[connecting] Restoring session {phone}..."));
-    let authenticated = telegram.restore(&phone, &password, session).await?;
+    let mut authenticated = telegram.restore(&phone, &password, session).await?;
 
     let mut runner =
         LuaBotRunner::new(authenticated.client, authenticated.updates, console.clone())?;
@@ -308,10 +313,14 @@ async fn run_direct_bot(
 
     let run_res = runner.run_event_loop().await;
 
-    if let Some(ref password) = authenticated.session_password
-        && let Err(error) = telegram.persist_and_secure(&phone, password, config).await
-    {
-        tracing::warn!(error = %error, "Failed to persist and secure encrypted session");
+    drop(runner);
+
+    if let Some(ref password) = authenticated.session_password {
+        if let Err(error) = telegram.persist_and_secure(&phone, password, config).await {
+            tracing::warn!(error = %error, "Failed to persist and secure encrypted session");
+        } else if let Some(ref mut guard) = authenticated.session_guard {
+            guard.disarm();
+        }
     }
 
     run_res?;
@@ -348,6 +357,7 @@ async fn run_multi_cluster(
 
     let mut runners: Vec<(String, String, LuaBotRunner)> = Vec::new();
     let mut session_passwords: Vec<(String, String)> = Vec::new();
+    let mut session_guards = Vec::new();
     let telegram = GrammersAuthGateway;
 
     for (idx, phone) in saved_phones.iter().enumerate() {
@@ -376,7 +386,7 @@ async fn run_multi_cluster(
         };
 
         console.print(&format!("[connecting] Restoring session {phone}..."));
-        let authenticated = match telegram
+        let mut authenticated = match telegram
             .restore(phone, &master_password, saved_session)
             .await
         {
@@ -396,6 +406,10 @@ async fn run_multi_cluster(
                 bot_script.name
             ));
             continue;
+        }
+
+        if let Some(guard) = authenticated.session_guard.take() {
+            session_guards.push(guard);
         }
 
         session_passwords.push((phone.clone(), master_password.clone()));
@@ -420,6 +434,10 @@ async fn run_multi_cluster(
         if let Err(e) = telegram.persist_and_secure(phone, password, config).await {
             tracing::warn!(phone = %phone, error = %e, "Failed to persist session after cluster shutdown");
         }
+    }
+
+    for mut guard in session_guards {
+        guard.disarm();
     }
 
     run_res?;

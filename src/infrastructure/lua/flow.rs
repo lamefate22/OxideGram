@@ -47,17 +47,82 @@ struct FlowCommandMatcher {
     action: Function,
 }
 
+/// Active session state for a specific chat dialog flow.
+#[derive(Debug, Clone)]
+struct ChatFlowSession {
+    step: String,
+    entered_at: Instant,
+}
+
 /// State machine coordinator for a dialog flow.
 struct FlowCoordinator {
     name: String,
     target_chats: Option<Vec<i64>>,
     initial_step: RwLock<Option<String>>,
-    current_steps: RwLock<HashMap<i64, String>>,
-    step_times: RwLock<HashMap<i64, Instant>>,
+    sessions: RwLock<HashMap<i64, ChatFlowSession>>,
     default_timeout: Option<f64>,
     steps: RwLock<HashMap<String, FlowStep>>,
     globals: RwLock<Vec<FlowGlobalMatcher>>,
     commands: RwLock<Vec<FlowCommandMatcher>>,
+}
+
+impl FlowCoordinator {
+    fn get_or_init_session(&self, chat_id: i64) -> (String, Instant) {
+        let init = self
+            .initial_step
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(mut map) = self.sessions.write() {
+            let session = map.entry(chat_id).or_insert_with(|| ChatFlowSession {
+                step: init,
+                entered_at: Instant::now(),
+            });
+            (session.step.clone(), session.entered_at)
+        } else {
+            (init, Instant::now())
+        }
+    }
+
+    fn set_step(&self, chat_id: i64, step: String) {
+        if let Ok(mut map) = self.sessions.write() {
+            let now = Instant::now();
+            map.insert(
+                chat_id,
+                ChatFlowSession {
+                    step,
+                    entered_at: now,
+                },
+            );
+        }
+    }
+
+    fn set_step_broadcast(&self, step: String) {
+        if let Ok(mut map) = self.sessions.write() {
+            let now = Instant::now();
+            map.insert(
+                0,
+                ChatFlowSession {
+                    step: step.clone(),
+                    entered_at: now,
+                },
+            );
+            for s in map.values_mut() {
+                s.step = step.clone();
+                s.entered_at = now;
+            }
+        }
+    }
+
+    fn current_step_name(&self, chat_id: i64) -> Option<String> {
+        if let Ok(map) = self.sessions.read()
+            && let Some(s) = map.get(&chat_id)
+        {
+            return Some(s.step.clone());
+        }
+        self.initial_step.read().ok().and_then(|g| g.clone())
+    }
 }
 
 /// Registers the `ox.flow(name, [options])` constructor in Lua.
@@ -93,8 +158,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                 name: flow_name.clone(),
                 target_chats,
                 initial_step: RwLock::new(initial_step),
-                current_steps: RwLock::new(HashMap::new()),
-                step_times: RwLock::new(HashMap::new()),
+                sessions: RwLock::new(HashMap::new()),
                 default_timeout,
                 steps: RwLock::new(HashMap::new()),
                 globals: RwLock::new(Vec::new()),
@@ -299,15 +363,10 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         }
                     };
 
-                    if let Ok(mut map) = coord_goto.current_steps.write() {
-                        if let Some(chat_id) = opt_chat {
-                            map.insert(chat_id, step_name);
-                        } else {
-                            map.insert(0, step_name.clone());
-                            for v in map.values_mut() {
-                                *v = step_name.clone();
-                            }
-                        }
+                    if let Some(chat_id) = opt_chat {
+                        coord_goto.set_step(chat_id, step_name);
+                    } else {
+                        coord_goto.set_step_broadcast(step_name);
                     }
                     Ok(())
                 },
@@ -323,16 +382,16 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         (chat_val, _) => value_to_chat_id(chat_val),
                     };
 
-                    let initial = coord_reset.initial_step.read().ok().and_then(|g| g.clone());
-                    if let (Some(init), Ok(mut map)) = (initial, coord_reset.current_steps.write()) {
-                        if let Some(chat_id) = opt_chat {
-                            map.insert(chat_id, init);
-                        } else {
-                            map.insert(0, init.clone());
-                            for v in map.values_mut() {
-                                *v = init.clone();
-                            }
-                        }
+                    let initial = coord_reset
+                        .initial_step
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    if let Some(chat_id) = opt_chat {
+                        coord_reset.set_step(chat_id, initial);
+                    } else {
+                        coord_reset.set_step_broadcast(initial);
                     }
                     Ok(())
                 },
@@ -348,20 +407,10 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         (chat_val, _) => value_to_chat_id(chat_val),
                     };
                     let chat = opt_chat.unwrap_or(0);
-                    let cur = coord_cur
-                        .current_steps
-                        .read()
-                        .ok()
-                        .and_then(|m| m.get(&chat).cloned());
-                    if let Some(s) = cur {
+                    if let Some(s) = coord_cur.current_step_name(chat) {
                         Ok(Value::String(lua.create_string(&s)?))
                     } else {
-                        let init = coord_cur.initial_step.read().ok().and_then(|g| g.clone());
-                        if let Some(i) = init {
-                            Ok(Value::String(lua.create_string(&i)?))
-                        } else {
-                            Ok(Value::Nil)
-                        }
+                        Ok(Value::Nil)
                     }
                 },
             )?;
@@ -437,9 +486,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         (Value::Table(_), Some(s)) => value_to_string(s)?,
                         (s, _) => value_to_string(s)?,
                     };
-                    if let Ok(mut map) = coord_ctx.current_steps.write() {
-                        map.insert(chat_id, target_step);
-                    }
+                    coord_ctx.set_step(chat_id, target_step);
                     Ok(())
                 })?;
                 ctx.set("go_to", go_to)?;
@@ -452,9 +499,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         .ok()
                         .and_then(|g| g.clone())
                         .unwrap_or_default();
-                    if let Ok(mut map) = coord_ctx_reset.current_steps.write() {
-                        map.insert(chat_id, init);
-                    }
+                    coord_ctx_reset.set_step(chat_id, init);
                     Ok(())
                 })?;
                 ctx.set("reset", reset)?;
@@ -523,25 +568,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                         };
 
                         if let Some(cmd_action) = matched_cmd {
-                            let active_step_name = {
-                                let mut res = String::new();
-                                if let Ok(mut map) = coord.current_steps.write() {
-                                    if let Some(step) = map.get(&chat_id) {
-                                        res = step.clone();
-                                    } else {
-                                        let init = coord
-                                            .initial_step
-                                            .read()
-                                            .ok()
-                                            .and_then(|g| g.clone())
-                                            .unwrap_or_default();
-                                        map.insert(chat_id, init.clone());
-                                        res = init;
-                                    }
-                                }
-                                res
-                            };
-
+                            let (active_step_name, _) = coord.get_or_init_session(chat_id);
                             let ctx = build_context(
                                 &lua,
                                 &coord,
@@ -559,9 +586,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                                     "[FLOW] [{}] Command /{cmd} -> step {target}",
                                     coord.name
                                 );
-                                if let Ok(mut map) = coord.current_steps.write() {
-                                    map.insert(chat_id, target);
-                                }
+                                coord.set_step(chat_id, target);
                             }
                             return Ok(());
                         }
@@ -582,15 +607,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                     };
 
                     if let Some(global_action) = matched_global {
-                        let active_step_name = {
-                            let mut res = String::new();
-                            if let Ok(map) = coord.current_steps.read()
-                                && let Some(step) = map.get(&chat_id)
-                            {
-                                res = step.clone();
-                            }
-                            res
-                        };
+                        let active_step_name = coord.current_step_name(chat_id).unwrap_or_default();
                         let ctx = build_context(
                             &lua,
                             &coord,
@@ -603,32 +620,13 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
 
                         if let Value::String(s) = result_val {
                             let target = s.to_str()?.to_string();
-                            if let Ok(mut map) = coord.current_steps.write() {
-                                map.insert(chat_id, target);
-                            }
+                            coord.set_step(chat_id, target);
                         }
                         return Ok(());
                     }
 
                     // 3. Resolve active step
-                    let active_step_name = {
-                        let mut res = String::new();
-                        if let Ok(mut map) = coord.current_steps.write() {
-                            if let Some(step) = map.get(&chat_id) {
-                                res = step.clone();
-                            } else {
-                                let init = coord
-                                    .initial_step
-                                    .read()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                                    .unwrap_or_default();
-                                map.insert(chat_id, init.clone());
-                                res = init;
-                            }
-                        }
-                        res
-                    };
+                    let (active_step_name, entered_at) = coord.get_or_init_session(chat_id);
 
                     if active_step_name.is_empty() {
                         return Ok(());
@@ -655,16 +653,9 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
 
                     // Check step timeout
                     let now = Instant::now();
-                    let is_timed_out = {
-                        if let (Ok(times), Some(limit)) = (coord.step_times.read(), timeout_secs) {
-                            times
-                                .get(&chat_id)
-                                .map(|&last| now.duration_since(last).as_secs_f64() > limit)
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        }
-                    };
+                    let is_timed_out = timeout_secs
+                        .map(|limit| now.duration_since(entered_at).as_secs_f64() > limit)
+                        .unwrap_or(false);
 
                     if is_timed_out {
                         if let Some(to_cb) = on_timeout {
@@ -680,9 +671,7 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                             .ok()
                             .and_then(|g| g.clone())
                             .unwrap_or_default();
-                        if let Ok(mut map) = coord.current_steps.write() {
-                            map.insert(chat_id, init);
-                        }
+                        coord.set_step(chat_id, init);
                         return Ok(());
                     }
 
@@ -693,10 +682,6 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
                             .any(|m| text_lower.contains(&m.to_lowercase()));
 
                     if matches {
-                        if let Ok(mut times) = coord.step_times.write() {
-                            times.insert(chat_id, now);
-                        }
-
                         // Build ctx table
                         let ctx = build_context(
                             &lua,
@@ -715,9 +700,9 @@ pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error>
 
                         if let Some(target) = transition_step {
                             tracing::info!(target: "oxidegram", "[FLOW] [{}] Step: {} -> {}", coord.name, active_step_name, target);
-                            if let Ok(mut map) = coord.current_steps.write() {
-                                map.insert(chat_id, target);
-                            }
+                            coord.set_step(chat_id, target);
+                        } else {
+                            coord.set_step(chat_id, active_step_name);
                         }
                     }
 

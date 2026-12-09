@@ -7,10 +7,13 @@
 --------------------------------------------------------------------------------
 
 ---@alias ParseMode "markdown" | "md" | "html"
+---@alias DelaySpec number | number[] | { min: number, max: number }
+---@alias TextOrVariants string | string[]
+---@alias ChatAction "typing" | "cancel" | "record_video" | "upload_video" | "record_voice" | "upload_voice" | "upload_document" | "choose_sticker"
 
 --- Options for sending, replying, and editing messages.
 ---@class MessageOptions
----@field delay? number Delay in seconds to wait before sending (applies human-like jitter).
+---@field delay? DelaySpec Fixed delay in seconds or `{ min, max }` range for random delay.
 ---@field parse_mode? ParseMode Text formatting mode ("markdown" or "html").
 
 --- Callback answer received after clicking an inline callback button.
@@ -69,11 +72,16 @@
 
 --- Options table for sticker sending.
 ---@class StickerTableOptions
+---@field [1]? string Positional sticker pack name, URL (`"https://t.me/addstickers/...#2"`), `"Pack:Index"`, or file path.
+---@field [2]? integer|string Positional 1-based index or emoji when pack is specified at `[1]`.
 ---@field chat_id? integer Destination Telegram chat ID (required for ox.send_sticker).
 ---@field chat? integer Alias for chat_id.
 ---@field to? integer Alias for chat_id.
 ---@field set? string Sticker pack name (short name or URL, e.g. "HotCherry", "https://t.me/addstickers/HotCherry").
 ---@field pack? string Alias for set.
+---@field source? string Alias for set or path.
+---@field url? string Alias for set URL.
+---@field target? string Alias for set or path.
 ---@field sticker? string Alias for set or combined "Pack:Index" string.
 ---@field index? integer 1-based index of the sticker within the pack.
 ---@field emoji? string Target emoji matching the sticker within the pack or local sticker alt.
@@ -84,7 +92,7 @@
 ---@field doc_id? integer Alias for id.
 ---@field access_hash? integer Telegram document access hash.
 ---@field file_reference? string|integer[] Base64 or byte array of file reference.
----@field delay? number Optional delay in seconds before sending.
+---@field delay? DelaySpec Optional delay in seconds or `{ min, max }` range before sending.
 
 --- Enriched Telegram message event passed to message callbacks and flow actions.
 ---@class MessageEvent
@@ -225,6 +233,30 @@ function MessageEvent:click(query_or_index, delay) end
 ---@param delay? number Optional delay in seconds.
 ---@return BotCallbackAnswer|boolean Result of clicking.
 function MessageEvent:click_button(callback_data, delay) end
+
+--- Checks whether this message or active keyboard has a button matching `query`.
+--- Supports both colon syntax (`event:has_button(...)`) and dot syntax (`event.has_button(...)`).
+---@overload fun(query: string): boolean
+---@param query string Button text or substring to check.
+---@return boolean
+function MessageEvent:has_button(query) end
+
+--- Sends a typing / upload status indicator in the event's chat and optionally waits before returning.
+--- Supports both colon syntax (`event:typing(...)`) and dot syntax (`event.typing(...)`).
+---
+--- Example:
+--- ```lua
+--- event:typing(1.5)
+--- event:typing({ 0.8, 1.8 }, "record_voice")
+--- ```
+---@overload fun(delay?: DelaySpec, action?: ChatAction): nil
+---@overload fun(action: ChatAction, delay?: DelaySpec): nil
+---@overload fun(options: { delay?: DelaySpec, action?: ChatAction }): nil
+---@overload fun(self: MessageEvent, delay?: DelaySpec, action?: ChatAction): nil
+---@param delay? DelaySpec Optional sleep duration in seconds after sending the chat action.
+---@param action? ChatAction Chat action name (default `"typing"`).
+---@return nil
+function MessageEvent:typing(delay, action) end
 
 --- Replies directly to this message with a sticker (`reply_to`).
 --- Supports sticker pack name + index (1-based), sticker pack name + emoji, local file (.webp/.tgs/.webm), or options table.
@@ -471,20 +503,20 @@ function Flow:reset() end
 --- Options table for `ox.send_message`.
 ---@class SendMessageTableOptions : MessageOptions
 ---@field chat_id integer Target chat ID.
----@field text string Message text content.
+---@field text TextOrVariants Message text or array of variants chosen at random.
 
 --- Options table for `ox.edit_message`.
 ---@class EditMessageTableOptions : MessageOptions
 ---@field chat_id integer Target chat ID.
 ---@field message_id integer ID of message to edit.
----@field text string New message content.
+---@field text TextOrVariants New message content or array of variants.
 
 --- Options table for `ox.delete_message`.
 ---@class DeleteMessageTableOptions
 ---@field chat_id integer Target chat ID.
 ---@field message_id? integer Single message ID to delete.
 ---@field ids? integer[] Array of numeric message IDs to delete.
----@field delay? number Optional delay in seconds.
+---@field delay? DelaySpec Optional delay in seconds or `{ min, max }` range.
 
 --- Options table for `ox.react`.
 ---@class ReactTableOptions
@@ -492,20 +524,20 @@ function Flow:reset() end
 ---@field message_id integer Message ID to react to.
 ---@field emoji string Emoji string (e.g. "👍").
 ---@field reaction? string Alias for emoji.
----@field delay? number Optional delay in seconds.
+---@field delay? DelaySpec Optional delay in seconds or `{ min, max }` range.
 
 --- Options table for `ox.pin_message`.
 ---@class PinMessageTableOptions
 ---@field chat_id integer Target chat ID.
 ---@field message_id integer Message ID to pin.
----@field delay? number Optional delay in seconds.
+---@field delay? DelaySpec Optional delay in seconds or `{ min, max }` range.
 
 --- Options table for `ox.forward_message`.
 ---@class ForwardMessageTableOptions
 ---@field to_chat_id integer Destination chat ID.
 ---@field from_chat_id integer Source chat ID.
 ---@field message_id integer Message ID to forward.
----@field delay? number Optional delay in seconds.
+---@field delay? DelaySpec Optional delay in seconds or `{ min, max }` range.
 
 --- Options table for media sending functions.
 ---@class SendMediaTableOptions : MessageOptions
@@ -524,6 +556,7 @@ function Flow:reset() end
 ---@field default? string Default fallback path if user presses Enter without typing.
 ---@field must_exist? boolean Whether the file must exist on disk (default true).
 ---@field extensions? string[]|string Allowed file extensions without dot (e.g. `{"json", "txt"}` or `"json,txt"`).
+---@field remember? string Persistence key in `data/storage/` to remember the last entered value.
 
 --- Options table for `ox.file` when passed as a single table.
 ---@class FileTableOptions : FileConfig
@@ -533,17 +566,58 @@ function Flow:reset() end
 ---@class InputTableOptions
 ---@field prompt string Prompt label shown to the user.
 ---@field default? string Default fallback value.
+---@field required? boolean Re-prompt if input is blank (default false).
+---@field validate? fun(value: string): boolean|string, string? Optional validator returning `true`/`nil` or error message.
+---@field remember? string Persistence key in `data/storage/` to remember the last entered value.
+
+--- Options table for `ox.number` when passed as a single table.
+---@class NumberTableOptions
+---@field prompt string Prompt label shown to the user.
+---@field default? number Default fallback numeric value.
+---@field min? number Minimum allowed numeric value.
+---@field max? number Maximum allowed numeric value.
+---@field integer? boolean Require whole integer value (default false).
+---@field validate? fun(value: number): boolean|string, string? Optional validator returning `true`/`nil` or error message.
+---@field remember? string Persistence key in `data/storage/` to remember the last entered value.
 
 --- Options table for `ox.select` when passed as a single table.
 ---@class SelectTableOptions
 ---@field prompt string Prompt label shown to the user.
 ---@field options (string | SelectOptionItem)[] Array of options or label/value tables.
 ---@field default? string Default selected option.
+---@field remember? string Persistence key in `data/storage/` to remember the last chosen value.
 
---- Options table for `ox.confirm` when passed as a single table.
----@class ConfirmTableOptions
----@field prompt string Question or prompt text.
----@field default? boolean Default boolean answer when pressing Enter.
+--- Options table for `ox.multi_select` when passed as a single table.
+---@class MultiSelectTableOptions
+---@field prompt string Prompt label shown to the user.
+---@field options (string | SelectOptionItem)[] Array of options or label/value tables.
+---@field defaults? string[] Default pre-checked option values.
+---@field min? integer Minimum required selections.
+---@field max? integer Maximum allowed selections.
+---@field remember? string Persistence key in `data/storage/` to remember the last chosen list.
+
+--- Single field descriptor inside `ox.setup`.
+---@class SetupField
+---@field key string Field name stored in the returned configuration table.
+---@field type? "input" | "text" | "number" | "integer" | "int" | "select" | "multi_select" | "confirm" | "file" Input prompt widget type.
+---@field prompt? string Terminal prompt label (defaults to `<key>:`).
+---@field options? (string | SelectOptionItem)[] Choices for `select` / `multi_select`.
+---@field default? any Fallback value or value used when `when(cfg)` returns `false`.
+---@field defaults? string[] Default pre-checked values for `multi_select`.
+---@field required? boolean Re-prompt until non-blank for text fields.
+---@field min? number Minimum value (`number`) or selection count (`multi_select`).
+---@field max? number Maximum value (`number`) or selection count (`multi_select`).
+---@field integer? boolean Require whole integer for `number` fields.
+---@field must_exist? boolean Require existing file for `file` fields (default true).
+---@field extensions? string[]|string Allowed extensions for `file` fields.
+---@field when? fun(cfg: table): boolean Predicate receiving partial config; skips prompt if false.
+---@field validate? fun(value: any, cfg: table): boolean|string, string? Custom field validator.
+
+--- Schema configuration for `ox.setup`.
+---@class SetupSchema
+---@field profile? string Profile name for saving and quick-reusing settings across runs.
+---@field confirm_reuse? boolean Ask to reuse saved profile settings before prompting (default true).
+---@field fields SetupField[] Ordered list of interactive startup fields.
 
 --- OxideGram Global Automation API.
 ---@class OxideGramAPI
@@ -871,6 +945,38 @@ function ox.input(prompt, default) end
 ---@return string The selected and validated file path.
 function ox.file(prompt, options) end
 
+---@overload fun(options: MultiSelectTableOptions): string[]
+---@param prompt string Prompt label shown to the user.
+---@param options (string | SelectOptionItem)[] Array of options or label/value tables.
+---@param defaults? string[] Default pre-checked option values.
+---@return string[] selected List of chosen option values.
+function ox.multi_select(prompt, options, defaults) end
+
+--- Prompts the user for a validated number or integer in the terminal.
+---@overload fun(options: NumberTableOptions): number
+---@param prompt string Prompt label shown to the user.
+---@param default? number Default numeric fallback value.
+---@return number
+function ox.number(prompt, default) end
+
+--- Declarative interactive startup configurator with conditional fields (`when`),
+--- validation, and automatic saved preset reuse via `profile`.
+---
+--- Example:
+--- ```lua
+--- local cfg = ox.setup {
+---     profile = "anonchat",
+---     fields = {
+---         { key = "mode", type = "select", prompt = "Mode?", options = { "text", "photo" }, default = "text" },
+---         { key = "msg", type = "input", prompt = "Message?", required = true, when = function(c) return c.mode == "text" end },
+---     }
+--- }
+--- ```
+---@overload fun(fields: SetupField[]): table<string, any>
+---@param schema SetupSchema|SetupField[] Configuration schema or array of field definitions.
+---@return table<string, any> config Key-value table populated with validated startup settings.
+function ox.setup(schema) end
+
 --- Escapes special characters for Telegram MarkdownV2 formatting.
 ---@param text string
 ---@return string
@@ -895,6 +1001,19 @@ function ox.escape_html(text) end
 ---@param options? FlowOptions Flow configuration and chat filters.
 ---@return Flow
 function ox.flow(name, options) end
+
+--- Shorthand for `ox.flow` scoped to a specific target chat (`incoming = true, has_text = true`).
+---
+--- Example:
+--- ```lua
+--- local bot = ox.chat(TARGET_CHAT_ID)
+--- bot:on("Hello", function(event) event:reply("Hi!") end)
+--- ```
+---@overload fun(options: FlowOptions): Flow
+---@param chat_id integer|FlowOptions Target Telegram peer ID or flow options table.
+---@param options? FlowOptions Optional additional flow settings (e.g. `timeout`, `name`).
+---@return Flow
+function ox.chat(chat_id, options) end
 
 --- Gracefully requests the bot to stop its event loop and terminate.
 ---@return nil
@@ -923,37 +1042,34 @@ function ox.stop() end
 ---@field extract_command fun(str: string, bot_username?: string): string|nil, string
 ---@field lines fun(str: string): string[]
 
---- Checks if string contains a substring (case-sensitive or plain).
----@param self string
+--- Checks if string contains a substring (case-insensitive by default).
 ---@param substring string
+---@param case_insensitive? boolean Whether comparison ignores ASCII/Unicode casing (default `true`).
 ---@return boolean
-function string:contains(substring) end
+function string:contains(substring, case_insensitive) end
 
---- Checks if string starts with a given prefix.
----@param self string
+--- Checks if string starts with a given prefix (case-insensitive by default).
 ---@param prefix string
+---@param case_insensitive? boolean Whether comparison ignores casing (default `true`).
 ---@return boolean
-function string:starts_with(prefix) end
+function string:starts_with(prefix, case_insensitive) end
 
---- Checks if string ends with a given suffix.
----@param self string
+--- Checks if string ends with a given suffix (case-insensitive by default).
 ---@param suffix string
+---@param case_insensitive? boolean Whether comparison ignores casing (default `true`).
 ---@return boolean
-function string:ends_with(suffix) end
+function string:ends_with(suffix, case_insensitive) end
 
 --- Splits string by separator into an array table of substrings.
----@param self string
 ---@param separator? string Delimiter (default is whitespace).
 ---@return string[]
 function string:split(separator) end
 
 --- Strips leading and trailing whitespace from string.
----@param self string
 ---@return string
 function string:trim() end
 
 --- Replaces occurrences of `target` with `replacement`. If `is_regex` is true, compiles target as regular expression.
----@param self string
 ---@param target string Substring or regex pattern.
 ---@param replacement string Replacement text.
 ---@param is_regex? boolean Whether `target` is a regular expression (default false).
@@ -961,60 +1077,50 @@ function string:trim() end
 function string:replace(target, replacement, is_regex) end
 
 --- Strips prefix from string if it starts with it.
----@param self string
 ---@param prefix string
 ---@return string
 function string:strip_prefix(prefix) end
 
 --- Strips suffix from string if it ends with it.
----@param self string
 ---@param suffix string
 ---@return string
 function string:strip_suffix(suffix) end
 
 --- Pads string on the left until it reaches `length`.
----@param self string
 ---@param length integer
 ---@param pad_char? string Single padding character (default " ").
 ---@return string
 function string:pad_left(length, pad_char) end
 
 --- Pads string on the right until it reaches `length`.
----@param self string
 ---@param length integer
 ---@param pad_char? string Single padding character (default " ").
 ---@return string
 function string:pad_right(length, pad_char) end
 
 --- Returns true if string is empty (`""`).
----@param self string
 ---@return boolean
 function string:is_empty() end
 
 --- Returns true if string is empty or contains only whitespace.
----@param self string
 ---@return boolean
 function string:is_blank() end
 
 --- Escapes special characters for Telegram MarkdownV2 formatting.
----@param self string
 ---@return string
 function string:escape_markdown() end
 
 --- Escapes special characters (`&`, `<`, `>`, `"`) for Telegram HTML formatting.
----@param self string
 ---@return string
 function string:escape_html() end
 
 --- Extracts command name without slash and arguments from string.
----@param self string
 ---@param bot_username? string Bot username to strip (e.g. "mybot" for `/start@mybot`).
 ---@return string|nil command Command name or nil if not a command.
 ---@return string args Remainder arguments string.
 function string:extract_command(bot_username) end
 
 --- Splits string into array of lines.
----@param self string
 ---@return string[]
 function string:lines() end
 

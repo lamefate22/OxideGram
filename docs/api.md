@@ -83,9 +83,9 @@ ox.send_message(options_table)
 | Parameter | Type | Required | Description | Default |
 |:---|:---|:---|:---|:---|
 | `chat_id` | `integer` | Yes | Target Telegram peer / chat ID. | — |
-| `text` | `string` | Yes | Text content of the message. | — |
-| `options` | `table` \| `number` | No | Configuration table or numeric delay in seconds. | `nil` |
-| `options.delay` | `number` | No | Delay in seconds before sending (with natural jitter). | `0` |
+| `text` | `string` \| `string[]` | Yes | Text content or array of message variants chosen at random. | — |
+| `options` | `table` \| `number` | No | Configuration table or numeric/range delay in seconds. | `nil` |
+| `options.delay` | `number` \| `number[]` \| `{min, max}` | No | Fixed delay in seconds or random range (e.g. `{ 1.0, 3.0 }`). | `0` |
 | `options.parse_mode` | `string` | No | Text parser: `"markdown"` (or `"md"`) or `"html"`. | `nil` (plain text) |
 
 #### Examples
@@ -627,6 +627,9 @@ ox.input(options_table)
 |:---|:---|:---|:---|:---|
 | `prompt` | `string` | Yes | Text prompt shown to the user. | — |
 | `default` | `string` | No | Default fallback value when Enter is pressed without typing. | `nil` |
+| `required` | `boolean` | No | Re-prompt if entered string is empty/blank (in table syntax). | `false` |
+| `validate` | `function(val)` | No | Custom validator returning `true`/`nil` or error message. | `nil` |
+| `remember` | `string` | No | Storage key to remember last entered value as default next time. | `nil` |
 
 #### Examples
 
@@ -775,6 +778,77 @@ local script_file = ox.file {
 
 ---
 
+### `ox.number`
+
+Prompts the operator for a validated number or integer with optional bounds checks.
+
+#### Syntax
+
+```lua
+ox.number(prompt[, default])
+ox.number(options_table)
+```
+
+```lua
+local delay_secs = ox.number {
+    prompt = "Delay between replies (sec):",
+    default = 3.5,
+    min = 0.5,
+    max = 30.0,
+    remember = "reply_delay",
+}
+```
+
+---
+
+### `ox.multi_select`
+
+Renders a terminal multi-selection menu allowing the user to check multiple options with Space and confirm with Enter.
+
+#### Syntax
+
+```lua
+ox.multi_select(prompt, options[, defaults])
+ox.multi_select(options_table)
+```
+
+```lua
+local modes = ox.multi_select {
+    prompt = "Select active modes:",
+    options = { "text", "photo", "sticker" },
+    defaults = { "text" },
+    min = 1,
+}
+```
+
+---
+
+### `ox.setup`
+
+Declarative startup configurator supporting typed prompts, conditional fields (`when`), custom validation (`validate`), and automatic saved preset reuse (`profile`).
+
+#### Syntax
+
+```lua
+local cfg = ox.setup(schema_or_fields)
+```
+
+```lua
+local cfg = ox.setup {
+    profile = "anonchat",
+    fields = {
+        { key = "mode",    type = "select",  prompt = "Working mode?", options = { "text", "photo", "both" }, default = "text" },
+        { key = "premium", type = "confirm", prompt = "Use premium search?", default = false },
+        { key = "path",    type = "file",    prompt = "Photo path:", must_exist = true,
+          when = function(c) return c.mode == "photo" or c.mode == "both" end },
+        { key = "message", type = "input",   prompt = "Message:", required = true,
+          when = function(c) return c.mode ~= "photo" end },
+    },
+}
+```
+
+---
+
 ## Dialog Flow
 
 The Dialog Flow engine provides multi-step finite state machines and top-level command routing, replacing ad-hoc message listeners for structured conversations.
@@ -803,6 +877,18 @@ local flow = ox.flow(name[, options])
 | `options.private` | `boolean` | No | Match private 1-on-1 chats. | `nil` |
 | `options.group` | `boolean` | No | Match basic group chats. | `nil` |
 | `options.channel` | `boolean` | No | Match supergroups and channels. | `nil` |
+
+---
+
+### `ox.chat`
+
+Shorthand constructor equivalent to `ox.flow` bound to a specific chat (`incoming = true`, `has_text = true`).
+
+```lua
+local bot = ox.chat(5368542790)
+-- Or with extra options:
+local bot = ox.chat(5368542790, { timeout = 60, name = "support_chat" })
+```
 
 ---
 
@@ -1214,6 +1300,29 @@ event:click_button {
     data = '{"com":"START_DIAL_POST","data":"1108360"}',
     delay = 1.0,
 }
+```
+
+---
+
+### `event:has_button`
+
+Returns `true` if the message keyboard contains a button matching `query` (exact, normalized, or substring match).
+
+```lua
+if event:has_button("Confirm") then
+    event:click("Confirm")
+end
+```
+
+---
+
+### `event:typing`
+
+Sends a chat action indicator (default `"typing"`) to the current chat and optionally waits before returning.
+
+```lua
+event:typing(1.2)
+event:typing({ 0.8, 1.8 }, "record_voice")
 ```
 
 ---

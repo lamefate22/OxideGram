@@ -7,7 +7,7 @@ title: Script Examples
 
 [Home](index.html) | [API Reference](api.html) | [Message Filters](filters.html)
 
-This collection provides copy-ready, production-grade script examples for common Telegram automation patterns. Place these scripts in `data/bots/<name>.lua` or generate starting boilerplates with `oxidegram template create`.
+This collection provides copy-ready, production-grade script examples for common Telegram automation patterns. Place these scripts in `data/bots/<name>.lua` or generate starting boilerplates with `oxidegram template new <name> --kind flow`.
 
 ---
 
@@ -429,7 +429,7 @@ OxideGram monitors script files on disk and automatically hot-reloads code witho
 
 1. Launch your bot via the CLI:
    ```bash
-   cargo run -- my_bot
+   cargo run -- run my_bot
    ```
 2. Open `data/bots/my_bot.lua` in your editor (e.g. Zed or VS Code).
 3. Modify existing handler logic or add a new command.

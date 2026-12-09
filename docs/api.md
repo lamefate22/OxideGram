@@ -573,6 +573,9 @@ ox.send_sticker(options_table)
 | `options.index` | `integer` | No | 1-based index of sticker in the pack. | `1` |
 | `options.emoji` | `string` | No | Target emoji matching sticker in the pack or local sticker alt. | `nil` |
 | `options.file` | `string` | No | Local filesystem path to `.webp`, `.tgs`, or `.webm` file. | `nil` |
+| `options.id` | `integer` | No | Raw Telegram document ID (aliases: `doc_id`, `sticker`). | `nil` |
+| `options.access_hash` | `integer` | No | Telegram document access hash (required with `id`). | `nil` |
+| `options.file_reference` | `string` \| `integer[]` | No | Optional Base64 string or byte array of the MTProto file reference. | `[]` |
 | `options.delay` | `number` | No | Delay in seconds before sending. | `0` |
 
 #### Examples
@@ -1237,6 +1240,9 @@ event:reply_sticker(options_table)
 | `options.index` | `integer` | No | 1-based index of sticker in the pack. | `1` |
 | `options.emoji` | `string` | No | Emoji matching sticker in the pack or local sticker alt. | `nil` |
 | `options.file` | `string` | No | Local filesystem path to `.webp`, `.tgs`, or `.webm` file. | `nil` |
+| `options.id` | `integer` | No | Raw Telegram document ID (aliases: `doc_id`, `sticker`). | `nil` |
+| `options.access_hash` | `integer` | No | Telegram document access hash (required with `id`). | `nil` |
+| `options.file_reference` | `string` \| `integer[]` | No | Optional Base64 string or byte array of the MTProto file reference. | `[]` |
 | `options.delay` | `number` | No | Delay in seconds before sending. | `0` |
 
 #### Examples
@@ -1557,8 +1563,8 @@ ox.log:info("Service ready.")
 OxideGram includes a built-in interactive simulator for testing Lua bot logic locally without connecting to Telegram or requiring active credentials:
 
 ```bash
-# Run simulator for a script in data/bots/
-cargo run -- sim echo
+# Run simulator for a script file
+cargo run -- sim data/bots/echo.lua
 ```
 
 ### Simulator REPL Commands

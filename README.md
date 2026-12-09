@@ -1,38 +1,33 @@
 # OxideGram
 
-OxideGram is a terminal-first Telegram automation client written in Rust. It connects directly to Telegram through MTProto and runs user-defined Lua scripts for message handling.
-
-The project is a CLI-focused rewrite of [NoxGram](https://github.com/lamefate22/NoxGram). It is currently in an early development stage, so the scripting API may still evolve.
+OxideGram is a terminal-first Telegram userbot & automation client written in Rust. It connects directly to Telegram through MTProto (`grammers`) and runs user-defined Lua 5.4 scripts for reactive message handling, multi-step dialog flows, button automation, media/sticker transfers, and multi-session orchestration.
 
 ## Features
 
-- Telethon-like message filters for chats, senders, direction, chat type, commands, text, and regular expressions
-- Argon2id password-based key derivation and AES-256-GCM authenticated encryption
-- Minimal dark-terminal interface with consistent interactive prompt styling
-- Native Telegram user authorization through MTProto, powered by `grammers`
-- Embedded Lua 5.4 runtime, with no separate Lua installation required
-- Interactive terminal login with SMS codes and Telegram 2FA support
-- Cross-platform Rust codebase for Windows, Linux, and macOS
-- Multiple saved accounts with encrypted local sessions
-- Automatic discovery of `.lua` scripts in `data/bots/`
-- Structured daily log files with seven-file retention
+- **Native Telegram MTProto**: Direct user authorization via login codes and 2FA passwords, powered by `grammers` with automatic `FloodWait` retry handling.
+- **Embedded Lua 5.4 Runtime**: No external Lua installation required, with live script Hot-Reload without interrupting active Telegram connections.
+- **Declarative Message Filters**: Telethon-like filters for `chats`, `senders`, direction (`incoming`/`outgoing`), chat type (`private`/`group`/`channel`), `has_text`, `commands` (with `@bot` suffix normalization), and compiled regex `pattern` with positional/named capture groups.
+- **Dialog State Machine (`ox.flow`)**: Multi-step conversation workflows with per-step matchers, timeouts, session data (`ctx:set`/`ctx:get`), transitions (`ctx:go_to`/`ctx:reset`), and persistent JSON key-value storage (`ox.storage`).
+- **Button & Sticker Automation**: Full support for inspecting inline and reply keyboards (`event.buttons`), clicking buttons via text or raw MTProto `callback_data` (`event:click`, `event:click_button`, `ox.click_button`), and sending stickers by pack name/URL + 1-based index or emoji, local files (`.webp`/`.tgs`/`.webm`), or document pointers (`ox.send_sticker`, `event:reply_sticker`).
+- **Media & Rich Messaging**: Edit, delete, react, pin, forward messages, simulate typing/upload indicators (`ox.send_typing`), and transfer images, documents, audio, and voice notes.
+- **Hardware-Bound Security**: Sessions are encrypted with AES-256-GCM + Argon2id in `data/config.oxide`, paired with an optional hardware-bound local vault (`data/.device_vault`) across Windows, Linux, and Android (Termux).
+- **Offline Dry-Run Simulator & Multi-Session Cluster**: Interactive terminal simulator (`oxidegram sim`) to test Lua scripts offline, plus concurrent cluster execution (`oxidegram cluster`) across multiple Telegram accounts.
+- **Minimalist Dark-Terminal UI & Diagnostics**: Clean `inquire` menus, syntax checking (`oxidegram check`), script scaffolding (`oxidegram template new`), and daily rotating logs.
 
 ## Requirements
 
 To build OxideGram from source, install:
 
 - A Telegram `API_ID` and `API_HASH` from [my.telegram.org](https://my.telegram.org/)
-- Rust with Cargo and a toolchain that supports Rust 2024 edition
-- A C/C++ build toolchain required by native dependencies
+- Rust with Cargo (edition 2024 toolchain)
+- A C/C++ build toolchain required by native dependencies (Visual Studio Build Tools on Windows, `build-essential` on Debian/Ubuntu, Xcode Command Line Tools on macOS, or `clang`/`pkg-config` in Android Termux)
 - Git
-
-Common native toolchains are Visual Studio Build Tools on Windows, `build-essential` on Debian/Ubuntu, and Xcode Command Line Tools on macOS.
 
 ## Download And Install
 
 Prebuilt packages can be downloaded from the repository's **Releases** page when releases are available. Extract the archive and run the `OxideGram` executable from its directory so the adjacent `data/` directory can be used.
 
-To build the latest source version:
+To build from source:
 
 ```bash
 git clone https://github.com/lamefate22/OxideGram
@@ -43,7 +38,7 @@ cargo build --release
 The executable is created at:
 
 - Windows: `target/release/OxideGram.exe`
-- Linux and macOS: `target/release/OxideGram`
+- Linux, macOS, and Termux: `target/release/OxideGram`
 
 You can also start the development build directly:
 
@@ -51,32 +46,38 @@ You can also start the development build directly:
 cargo run
 ```
 
-## First Run
+## First Run & CLI Usage
 
-1. Place at least one Lua script in `data/bots/`. The repository includes `data/bots/echo.lua`.
-2. Start OxideGram from the repository or distribution root.
-3. Choose manual login on the first run.
-4. Enter your phone number, Telegram `API_ID`, `API_HASH`, login code, and 2FA password if requested.
-5. Choose a password used to encrypt the saved session locally.
-6. Select a discovered Lua script from the terminal menu.
-
-On later runs, auto-login lets you select a saved account and unlock it with its encryption password.
+1. Generate a starter script in `data/bots/` or copy one from [`examples/bots/`](examples/bots/):
+   ```bash
+   oxidegram template new echo --kind echo
+   ```
+2. Launch `oxidegram` (interactive minimalist menu) or use CLI subcommands directly:
+   - `oxidegram run <bot>` — run a script (`-s <phone>` to bind a specific account)
+   - `oxidegram cluster [--bots b1,b2]` — run scripts concurrently across saved sessions
+   - `oxidegram sim [path/to/bot.lua]` — test a bot offline in the interactive simulator REPL
+   - `oxidegram check [path/to/bot.lua]` — verify saved config and validate Lua syntax
+   - `oxidegram session <list|add|remove|lock|unlock|rebind|reencrypt|export|import>` — manage accounts, password rotation, and device migration backups
+   - `oxidegram template new <name> [--kind echo|buttons|flow|full]` — scaffold a new script
+3. On first authorization, enter your phone number, `API_ID`, `API_HASH`, login code (and 2FA password if enabled), plus a master encryption password. On trusted machines, you can store it in the hardware-bound vault (`data/.device_vault`) for passwordless startup, or supply `--password` / `OXIDEGRAM_PASSWORD`.
 
 OxideGram creates runtime files relative to its current working directory:
 
 ```text
 data/
-|-- bots/          # Lua scripts discovered at startup
-|-- logs/          # Daily application logs, kept for seven days
-|-- sessions/      # Working SQLite session files
-`-- config.oxide   # Account metadata and encrypted session payloads
+|-- .device_vault   # Hardware-bound encrypted master password (optional)
+|-- bots/           # Lua scripts discovered at startup
+|-- logs/           # Daily application logs, kept for seven days
+|-- sessions/       # Temporary SQLite sessions (cleaned after encryption)
+|-- storage/        # Per-bot persistent ox.storage JSON files
+`-- config.oxide    # Account metadata and encrypted session payloads
 ```
 
-Do not publish `data/config.oxide` or `data/sessions/`. They contain account and session information. These paths are excluded by the repository's `.gitignore`.
+Do not publish `data/config.oxide`, `data/.device_vault`, `data/sessions/`, or decrypted backup files. All sensitive runtime paths are excluded by `.gitignore`.
 
 ## Writing A Bot
 
-Create a `.lua` file under `data/bots/` and register one or more handlers:
+Create a `.lua` file under `data/bots/` and register message or dialog flow handlers:
 
 ```lua
 ox.on_message({
@@ -85,20 +86,24 @@ ox.on_message({
 }, function(event)
     event:reply("Hello from OxideGram!")
 end)
+
+ox.on_message({ commands = "sticker", incoming = true }, function(event)
+    event:reply_sticker("HotCherry:1")
+end)
 ```
 
-All specified filters are combined with logical AND.
+All keys in a filter table are combined with logical AND.
 
-See the [scripting engine documentation](docs/index.md) for the complete API, filter reference, event fields, behavior notes, and examples. Copy-ready scripts are available in [`examples/bots/`](examples/bots/).
+See the [full scripting documentation](docs/index.md) (and [API Reference](docs/api.md), [Message Filters](docs/filters.md), [Cookbook](docs/examples.md)) plus LuaCATS editor type definitions in [`types/oxidegram.d.lua`](types/oxidegram.d.lua) and sample bots in [`examples/bots/`](examples/bots/).
 
 ## Logging
 
-Logs are written to `data/logs/oxidegram*.log` and rotate daily. Up to seven files are retained. Terminal output remains focused on interactive prompts and fatal errors.
+Logs are written to `data/logs/oxidegram.YYYY-MM-DD.log` with daily rotation (up to seven files retained). Terminal output stays compact by default, suppressing noisy MTProto transport messages.
 
-The default filter records OxideGram messages at `info` level and warnings from dependencies. Set `OXIDEGRAM_LOG` to a `tracing-subscriber` filter for more detail:
+Use `--verbose` (`-v`) / `--quiet` (`-q`) flags or set `OXIDEGRAM_LOG` / `OXIDEGRAM_FILE_LOG`:
 
 ```bash
-# Linux or macOS
+# Linux, macOS, or Termux
 OXIDEGRAM_LOG=debug cargo run
 
 # PowerShell
@@ -108,38 +113,40 @@ cargo run
 
 ## Development
 
-OxideGram follows a DDD-inspired hexagonal structure. Dependency flow points inward, keeping Telegram, Lua, persistence, and terminal details outside the business rules:
+OxideGram follows Clean Architecture / hexagonal layering where dependencies point inward toward domain logic:
 
 ```text
 src/
-|-- domain/          # Pure session and message-filtering rules
-|-- application/     # Authentication use cases and dependency ports
-|-- infrastructure/  # Telegram, Lua, crypto, files, and logging adapters
-|-- presentation/    # Interactive terminal adapter
-`-- main.rs          # Composition root and process lifecycle
+|-- domain/          # Pure entities, filters, crypto & validation value objects
+|-- application/     # Use cases, orchestration, and dependency ports
+|-- infrastructure/  # Telegram MTProto, Lua 5.4 engine, crypto vault, storage, logging
+|-- presentation/    # CLI parser, minimalist terminal menus, handlers
+`-- main.rs          # Composition root wiring adapters to application ports
 
-presentation + infrastructure -> application -> domain
+presentation -> application -> domain
+infrastructure -> application -> domain
 ```
 
-The CLI uses an `inquire` render theme designed for dark terminals. It does not override the terminal background. Set the standard `NO_COLOR` environment variable to disable prompt colors.
+The terminal UI uses `inquire` styled for dark terminals without altering the background. Set `NO_COLOR=1` to disable ANSI prompt colors.
 
-Run the standard checks before submitting changes:
+Run standard checks before committing:
 
 ```bash
-cargo fmt -- --check
-cargo check
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test
-cargo clippy --all-targets -- -D warnings
+cargo run -- check
 ```
 
 The GitHub Pages documentation is stored in `docs/` and deployed by `.github/workflows/pages.yml`. In the GitHub repository settings, select **GitHub Actions** as the Pages source to enable deployment.
 
 ## Security Notes
 
-- Session payloads in `data/config.oxide` are encrypted with AES-256-GCM using a key derived from your password with Argon2id.
-- A working SQLite session file is recreated in `data/sessions/` during login. Protect the entire `data/` directory and the host account that runs OxideGram.
-- Passwords, API hashes, and session payloads are not intentionally written to application logs.
-- Lua scripts execute locally with the capabilities exposed by the embedded runtime. Only run scripts you trust.
+- Session payloads in `data/config.oxide` are encrypted with AES-256-GCM using a key derived from your password via Argon2id.
+- When enrolled, `data/.device_vault` wraps the master password using hardware probes so moving files to another device triggers verification rather than silent access; use `session rebind` or `session export`/`import` when migrating hosts.
+- Temporary SQLite session files in `data/sessions/` are automatically removed when sessions finish and persist cleanly.
+- Passwords, API hashes, and session payloads are not written to application logs.
+- Lua scripts execute locally with the capabilities exposed by the embedded runtime; only run scripts you trust.
 
 ## License
 

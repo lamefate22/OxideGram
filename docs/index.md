@@ -19,7 +19,7 @@ OxideGram is an asynchronous, high-performance Telegram userbot engine written i
 
 ### 1. Create a Bot Script
 
-Create a script file in `data/bots/echo.lua` (or generate one using `oxidegram template create echo`):
+Create a script file in `data/bots/echo.lua` (or generate one using `oxidegram template new echo --kind echo`):
 
 ```lua
 ox.on_message({ commands = "echo", incoming = true }, function(event)
@@ -37,7 +37,7 @@ end)
 oxidegram run echo
 
 # Or test the script offline in the interactive simulator
-oxidegram sim echo
+oxidegram sim data/bots/echo.lua
 
 # Or launch the interactive terminal selection menu
 oxidegram
@@ -53,20 +53,20 @@ OxideGram provides a command-line interface powered by `clap` v4:
 Usage: oxidegram [OPTIONS] [COMMAND]
 
 Commands:
-  run       Run a bot script with an active Telegram session
-  sim       Test a bot script offline in the interactive dry-run simulator
-  check     Analyze and validate bot scripts for syntax and deprecations
-  cluster   Run multiple bots concurrently across saved Telegram sessions
-  session   Manage stored Telegram sessions and hardware vault
-  template  Generate or list ready-to-use bot script templates
+  run       Run a specific bot script
+  sim       Test a bot script locally in offline Dry-Run simulator [aliases: test-bot]
+  check     Validate syntax of bot scripts and integrity of saved sessions
+  cluster   Launch a concurrent multi-session bot cluster
+  session   Manage Telegram sessions and hardware-bound encryption vault
+  template  Generate ready-to-run bot script templates
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -v, --verbose                  Enable verbose debug output in the terminal
-  -l, --log-level <LOG_LEVEL>    Terminal log verbosity [default: compact] [possible values: compact, detailed, silent]
-  -p, --password <PASSWORD>      Master password to decrypt sessions (or use OXIDEGRAM_PASSWORD env)
-  -h, --help                     Print help
-  -V, --version                  Print version
+  -v, --verbose              Enable verbose diagnostic logs in the terminal
+  -q, --quiet                Suppress all non-error output in the terminal
+      --password <PASSWORD>  Master decryption password (or set via OXIDEGRAM_PASSWORD env)
+  -h, --help                 Print help
+  -V, --version              Print version
 ```
 
 ### Common Commands
@@ -75,9 +75,9 @@ Options:
 | :--- | :--- |
 | **Run bot** | `oxidegram run hello` |
 | **Run bot with specific phone** | `oxidegram run hello -s +1234567890` |
-| **Run offline simulator** | `oxidegram sim hello` |
-| **Validate all scripts** | `oxidegram check` |
-| **Launch multi-bot cluster** | `oxidegram cluster bot1 bot2 bot3` |
+| **Run offline simulator** | `oxidegram sim data/bots/hello.lua` |
+| **Validate all scripts & sessions** | `oxidegram check` |
+| **Launch multi-bot cluster** | `oxidegram cluster --bots bot1,bot2,bot3` |
 | **List saved accounts** | `oxidegram session list` |
 | **Authorize new account** | `oxidegram session add` |
 | **Remove account** | `oxidegram session remove +1234567890` |
@@ -87,7 +87,7 @@ Options:
 | **Re-encrypt sessions (new password)** | `oxidegram session reencrypt` |
 | **Export decrypted backup** | `oxidegram session export -o backup.json` |
 | **Import & encrypt backup** | `oxidegram session import -f backup.json` |
-| **Generate script template** | `oxidegram template create flow --name my_dialog` |
+| **Generate script template** | `oxidegram template new my_dialog --kind flow` |
 
 ---
 
@@ -113,15 +113,11 @@ To eliminate repetitive password prompts on trusted machines, OxideGram includes
 OxideGram provides a dual-layer logging architecture powered by `tracing` and `tracing-appender`:
 
 1. **Terminal Output (Console)**:
-   - High-noise MTProto ping packets and internal transport details are suppressed.
-   - User actions and critical events appear as concise single-line entries:
-     - `[MSG]  [+1234567890] @target_user (ID: 987654) -> "Hello!"`
-     - `[ACT]  [+1234567890] Clicked inline button "Confirm" on msg 1042`
-     - `[FLOW] [+1234567890] Step transition: 'quiz' [question_1] -> [question_2]`
-     - `[LUA]  [+1234567890] [INFO] Custom user script message`
+   - High-noise MTProto ping packets and internal transport details are suppressed by default (`grammers_*=warn`).
+   - Use `-v` / `--verbose` for detailed diagnostics, `-q` / `--quiet` for warnings and errors only, or set `OXIDEGRAM_LOG` to override the console filter.
 2. **File Audit Log**:
-   - Comprehensive debug traces, state transitions, and network diagnostics are written asynchronously to `data/logs/` with daily rotation.
-   - Verbosity levels can be adjusted using the `OXIDEGRAM_LOG` and `OXIDEGRAM_FILE_LOG` environment variables or `--verbose` flag.
+   - Detailed logs are written to `data/logs/oxidegram.YYYY-MM-DD.log` with daily rotation (up to 7 files retained).
+   - Default file logging records `oxidegram=debug,lua=debug,grammers=info,warn,error`, customizable via `OXIDEGRAM_FILE_LOG`.
 
 ---
 
@@ -134,7 +130,7 @@ OxideGram provides a dual-layer logging architecture powered by `tracing` and `t
 - **Interactive Startup Prompts**: Request runtime inputs via interactive terminal select menus (`ox.select`), yes/no confirmations (`ox.confirm`), file path prompts (`ox.file`), and text prompts (`ox.input`).
 - **Keyboard Button Automation**: Comprehensive support for inline and reply keyboards (`event.buttons`), with programmatic click execution (`event:click`, `event:click_button`, `ox.click_button`), including MTProto callback data queries and raw JSON payloads.
 - **Rich Message Control**: Edit messages (`event:edit`), delete (`event:delete`), apply emoji reactions (`event:react`), pin messages (`event:pin`), and forward (`ox.forward_message`).
-- **Media File Transfers**: Send photos, uncompressed files, audio tracks, and native voice notes (`ox.send_image`, `ox.send_document`, `ox.send_audio`, `ox.send_voice`).
+- **Media & Stickers**: Send photos, uncompressed files, audio tracks, native voice notes, and Telegram stickers by pack/index, pack/emoji, pack URL, document pointer, or local file (`ox.send_image`, `ox.send_document`, `ox.send_audio`, `ox.send_voice`, `ox.send_sticker`, `event:reply_sticker`).
 - **Regex Captures and Background Timers**: Extract positional (`event.matches`) and named captures (`event.captures`), and manage background intervals and timeouts (`ox.set_interval`, `ox.set_timeout`).
 
 ---

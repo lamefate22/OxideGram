@@ -142,9 +142,9 @@ impl OxideConsole {
         Self
     }
 
-    /// Prints an informative modern dashboard header showing system status.
+    /// Prints a minimalist two-line status header showing version, sessions, bots, and vault state.
     pub fn print_dashboard_header(&self, sessions: usize, bots: usize, has_vault: bool) {
-        let vault_str = if has_vault { "Active [OK]" } else { "None" };
+        let vault_str = if has_vault { "vault on" } else { "vault off" };
         let version = env!("CARGO_PKG_VERSION");
 
         let no_color = std::env::var_os("NO_COLOR").is_some();
@@ -153,29 +153,19 @@ impl OxideConsole {
         } else {
             ("\x1b[36m", "\x1b[90m", "\x1b[1m", "\x1b[32m", "\x1b[0m")
         };
-
-        let raw_status = format!(
-            "  Sessions: {sessions} active   ·   Bots: {bots} ready   ·   Vault: {vault_str}"
-        );
-
-        let target_inner_width: usize = 67;
-        let padding = target_inner_width.saturating_sub(raw_status.chars().count());
-
-        // Inner chars outside middle dashes:
-        // "─ OXIDEGRAM " (12) + " v" + version + " ─" (4 + version.len()) = 16 + version.len()
-        let fixed_inner_chars = 16 + version.chars().count();
-        let middle_dashes = target_inner_width.saturating_sub(fixed_inner_chars);
+        let c_vault = if no_color {
+            ""
+        } else if has_vault {
+            c_green
+        } else {
+            c_dark
+        };
 
         println!();
+        println!("  {c_bold}{c_cyan}oxidegram{c_reset} {c_dark}v{version}{c_reset}");
         println!(
-            "  {c_dark}┌─{c_reset} {c_bold}{c_cyan}OXIDEGRAM{c_reset} {c_dark}{}{c_reset} {c_dark}v{version} ─┐{c_reset}",
-            "─".repeat(middle_dashes)
+            "  {c_bold}{sessions}{c_reset} {c_dark}sessions ·{c_reset} {c_bold}{bots}{c_reset} {c_dark}bots ·{c_reset} {c_vault}{vault_str}{c_reset}"
         );
-        println!(
-            "  {c_dark}│{c_reset}  Sessions: {c_bold}{sessions}{c_reset} active   {c_dark}·{c_reset}   Bots: {c_bold}{bots}{c_reset} ready   {c_dark}·{c_reset}   Vault: {c_green}{vault_str}{c_reset}{}{c_dark}│{c_reset}",
-            " ".repeat(padding)
-        );
-        println!("  {c_dark}└{}┘{c_reset}", "─".repeat(target_inner_width));
         println!();
     }
 
@@ -220,6 +210,8 @@ impl OxideConsole {
         }
 
         Select::new(hint, choices)
+            .with_page_size(10)
+            .without_help_message()
             .with_render_config(render_config())
             .prompt()
             .map_err(|e| format!("Failed to make selection: {e}"))

@@ -24,21 +24,21 @@ pub enum MainMenuAction {
 impl MainMenuAction {
     pub const ALL: &'static [MainMenuAction] = &[
         MainMenuAction::RunSingleBot,
-        MainMenuAction::TestInSimulator,
         MainMenuAction::RunMultiCluster,
-        MainMenuAction::CreateTemplate,
         MainMenuAction::ManageSessions,
+        MainMenuAction::TestInSimulator,
+        MainMenuAction::CreateTemplate,
         MainMenuAction::Exit,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::RunSingleBot => "Run Bot       · Single session execution",
-            Self::TestInSimulator => "Simulator     · Offline dry-run sandbox mode",
-            Self::RunMultiCluster => "Bot Cluster   · Concurrent multi-session cluster",
-            Self::CreateTemplate => "New Template  · Scaffold ready-to-run bot script",
-            Self::ManageSessions => "Session Vault · Manage Telegram accounts & security",
-            Self::Exit => "Exit          · Quit application",
+            Self::RunSingleBot => "Run bot",
+            Self::RunMultiCluster => "Cluster",
+            Self::ManageSessions => "Sessions",
+            Self::TestInSimulator => "Simulator",
+            Self::CreateTemplate => "New script",
+            Self::Exit => "Exit",
         }
     }
 
@@ -50,44 +50,44 @@ impl MainMenuAction {
 /// Actions available on the session & device vault management menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMenuAction {
+    Add,
     List,
     Lock,
-    Add,
-    TestUnlock,
     ExportBackup,
     ImportBackup,
     Rebind,
     Remove,
+    TestUnlock,
     Reencrypt,
     Back,
 }
 
 impl SessionMenuAction {
     pub const ALL: &'static [SessionMenuAction] = &[
+        SessionMenuAction::Add,
         SessionMenuAction::List,
         SessionMenuAction::Lock,
-        SessionMenuAction::Add,
-        SessionMenuAction::TestUnlock,
         SessionMenuAction::ExportBackup,
         SessionMenuAction::ImportBackup,
         SessionMenuAction::Rebind,
         SessionMenuAction::Remove,
+        SessionMenuAction::TestUnlock,
         SessionMenuAction::Reencrypt,
         SessionMenuAction::Back,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::List => "List           · View saved Telegram accounts",
-            Self::Lock => "Lock Vault     · Clear saved hardware password",
-            Self::Add => "Add Session    · Authorize and save new phone session",
-            Self::TestUnlock => "Test Unlock    · Verify device vault & password access",
-            Self::ExportBackup => "Export Backup  · Export decrypted sessions to local file",
-            Self::ImportBackup => "Import Backup  · Import plaintext sessions into vault",
-            Self::Rebind => "Re-bind Vault  · Re-link device vault to this machine",
-            Self::Remove => "Remove Session · Delete existing session from storage",
-            Self::Reencrypt => "Re-encrypt All · Change master key & re-encrypt store",
-            Self::Back => "Back           · Return to previous menu",
+            Self::Add => "Add",
+            Self::List => "List",
+            Self::Lock => "Lock",
+            Self::ExportBackup => "Export",
+            Self::ImportBackup => "Import",
+            Self::Rebind => "Rebind",
+            Self::Remove => "Remove",
+            Self::TestUnlock => "Unlock",
+            Self::Reencrypt => "Re-encrypt",
+            Self::Back => "Back",
         }
     }
 
@@ -115,10 +115,10 @@ impl TemplateKindAction {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Echo => "Echo    · Basic start/ping commands & echo",
-            Self::Flow => "Flow    · Step-by-step Dialog Flow (FSM)",
-            Self::Full => "Full    · Full showcase (Regex, timers, flood)",
-            Self::Buttons => "Buttons · Interactive button click simulator",
+            Self::Echo => "Echo",
+            Self::Flow => "Flow",
+            Self::Full => "Full",
+            Self::Buttons => "Buttons",
         }
     }
 
@@ -158,7 +158,7 @@ pub async fn run_interactive_menu(
             .map(|a| a.label().to_string())
             .collect();
 
-        let choice_label = match console.ask_select("Action:", menu_options) {
+        let choice_label = match console.ask_select("Menu", menu_options) {
             Ok(c) => c,
             Err(_) => {
                 console.print("Operation canceled.");
@@ -208,7 +208,7 @@ pub async fn run_session_menu(
             .map(|a| a.label().to_string())
             .collect();
 
-        let choice_label = match console.ask_select("Session Vault:", options) {
+        let choice_label = match console.ask_select("Sessions", options) {
             Ok(c) => c,
             Err(_) => return Ok(()),
         };
@@ -317,7 +317,7 @@ pub async fn create_template_flow(
         .map(|k| k.label().to_string())
         .collect();
 
-    let choice_label = match console.ask_select("Template Kind:", template_choices) {
+    let choice_label = match console.ask_select("Template", template_choices) {
         Ok(c) => c,
         Err(_) => {
             console.print("Canceled bot template creation.");
@@ -351,61 +351,37 @@ pub async fn create_template_flow(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_main_menu_actions_ordered_by_length_with_exit_last() {
-        let items = MainMenuAction::ALL;
-        assert_eq!(items.last().copied(), Some(MainMenuAction::Exit));
-
-        // Check non-exit items length is monotonically increasing
-        let non_exit = &items[..items.len() - 1];
-        let title_lengths: Vec<usize> = non_exit
-            .iter()
-            .map(|a| {
-                a.label()
-                    .split_once('·')
-                    .map(|(t, _)| t.trim().chars().count())
-                    .unwrap_or(0)
-            })
-            .collect();
-
-        for i in 1..title_lengths.len() {
+    fn assert_ordered_by_length(labels: &[&str], last_label: &str) {
+        assert_eq!(labels.last().copied(), Some(last_label));
+        let non_terminal = &labels[..labels.len() - 1];
+        for i in 1..non_terminal.len() {
+            let prev_len = non_terminal[i - 1].chars().count();
+            let curr_len = non_terminal[i].chars().count();
             assert!(
-                title_lengths[i] >= title_lengths[i - 1],
-                "Item {i} ({}) length {} is smaller than previous ({}) length {}",
-                non_exit[i].label(),
-                title_lengths[i],
-                non_exit[i - 1].label(),
-                title_lengths[i - 1]
+                curr_len >= prev_len,
+                "Item {i} ({}) length {curr_len} is smaller than previous ({}) length {prev_len}",
+                non_terminal[i],
+                non_terminal[i - 1],
             );
         }
     }
 
     #[test]
-    fn test_session_menu_actions_ordered_by_length_with_back_last() {
-        let items = SessionMenuAction::ALL;
-        assert_eq!(items.last().copied(), Some(SessionMenuAction::Back));
-
-        let non_back = &items[..items.len() - 1];
-        let title_lengths: Vec<usize> = non_back
+    fn test_main_menu_actions_ordered_by_length_with_exit_last() {
+        let labels: Vec<&str> = MainMenuAction::ALL
             .iter()
-            .map(|a| {
-                a.label()
-                    .split_once('·')
-                    .map(|(t, _)| t.trim().chars().count())
-                    .unwrap_or(0)
-            })
+            .map(MainMenuAction::label)
             .collect();
+        assert_ordered_by_length(&labels, MainMenuAction::Exit.label());
+    }
 
-        for i in 1..title_lengths.len() {
-            assert!(
-                title_lengths[i] >= title_lengths[i - 1],
-                "Session item {i} ({}) length {} is smaller than previous ({}) length {}",
-                non_back[i].label(),
-                title_lengths[i],
-                non_back[i - 1].label(),
-                title_lengths[i - 1]
-            );
-        }
+    #[test]
+    fn test_session_menu_actions_ordered_by_length_with_back_last() {
+        let labels: Vec<&str> = SessionMenuAction::ALL
+            .iter()
+            .map(SessionMenuAction::label)
+            .collect();
+        assert_ordered_by_length(&labels, SessionMenuAction::Back.label());
     }
 
     #[test]

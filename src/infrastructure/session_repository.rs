@@ -5,6 +5,7 @@
 
 use crate::application::authentication::SessionRepository;
 use crate::application::master_key::KeyValidator;
+use crate::application::session_management::SessionVaultRepository;
 use crate::domain::PhoneNumber;
 use crate::domain::identity::SavedSession;
 use crate::errors::{AuthError, ConfigError, OxideError};
@@ -14,7 +15,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::{debug, info};
@@ -31,9 +32,9 @@ pub struct DecryptedSessionBackup {
 /// Root data model representing OxideGram configuration file contents.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SettingsModel {
-    /// Map of phone numbers to encrypted session data.
+    /// Map of phone numbers to encrypted session data (sorted deterministically).
     #[serde(default)]
-    sessions: HashMap<String, PersistedSession>,
+    sessions: BTreeMap<String, PersistedSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +90,7 @@ impl OxideConfig {
 
     /// Internal helper ensuring that the configuration file and parent directory exist.
     async fn ensure_config_exists(&self) -> Result<(), OxideError> {
-        if !self.path.exists() {
+        if !tokio::fs::try_exists(&self.path).await.unwrap_or(false) {
             if let Some(parent) = self.path.parent() {
                 tokio::time::timeout(IO_TIMEOUT, fs::create_dir_all(parent))
                     .await
@@ -189,96 +190,33 @@ impl OxideConfig {
         }
     }
 
-    /// Verifies whether the provided master password can successfully decrypt saved sessions.
+    /// Verifies whether the provided master password can successfully decrypt all saved sessions.
     /// Returns `Ok(true)` if valid or if no sessions exist yet.
     /// Returns `Ok(false)` if password fails decryption on any saved session.
     pub async fn verify_password(&self, password: &str) -> Result<bool, OxideError> {
-        let Some(first) = self.data.sessions.values().next() else {
-            return Ok(true);
-        };
-        let Ok(salt_bytes) = URL_SAFE_NO_PAD.decode(&first.salt) else {
-            return Ok(false);
-        };
-        let Ok(salt) = salt_bytes.try_into() else {
-            return Ok(false);
-        };
-        match crypto::decrypt_string_async(password, &salt, &first.session_string).await {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
+        for persisted in self.data.sessions.values() {
+            let Ok(salt_bytes) = URL_SAFE_NO_PAD.decode(&persisted.salt) else {
+                return Ok(false);
+            };
+            let Ok(salt) = salt_bytes.try_into() else {
+                return Ok(false);
+            };
+            if crypto::decrypt_string_async(password, &salt, &persisted.session_string)
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
-    /// Re-encrypts all stored sessions with a new master password.
-    ///
-    /// Decrypts all sessions into memory using `old_password` first to guarantee data integrity,
-    /// then derives new salts and re-encrypts all session strings with `new_password`.
-    pub async fn reencrypt_all_sessions(
-        &mut self,
-        old_password: &str,
-        new_password: &str,
-    ) -> Result<usize, OxideError> {
-        if self.data.sessions.is_empty() {
-            return Ok(0);
-        }
-
-        // 1. Decrypt all sessions into memory first
-        let mut decrypted_sessions = Vec::new();
-        for (phone, persisted) in &self.data.sessions {
-            let salt_bytes = URL_SAFE_NO_PAD
-                .decode(&persisted.salt)
-                .map_err(|e| AuthError::DecryptionFailed(e.to_string()))?;
-            let salt: [u8; 16] = salt_bytes
-                .try_into()
-                .map_err(|_| AuthError::DecryptionFailed("Invalid salt length".into()))?;
-            let session_hex =
-                crypto::decrypt_string_async(old_password, &salt, &persisted.session_string)
-                    .await
-                    .map_err(|e| {
-                        AuthError::DecryptionFailed(format!(
-                            "Failed to decrypt session {phone}: {e}"
-                        ))
-                    })?;
-            decrypted_sessions.push((
-                phone.clone(),
-                persisted.api_id,
-                persisted.api_hash.clone(),
-                session_hex,
-            ));
-        }
-
-        // 2. Re-encrypt all sessions with new password and fresh salts
-        let count = decrypted_sessions.len();
-        for (phone, api_id, api_hash, session_hex) in decrypted_sessions {
-            let new_salt = crypto::generate_salt()?;
-            let encrypted =
-                crypto::encrypt_string_async(new_password, &new_salt, &session_hex).await?;
-            self.data.sessions.insert(
-                phone,
-                PersistedSession {
-                    salt: URL_SAFE_NO_PAD.encode(new_salt),
-                    api_id,
-                    api_hash,
-                    session_string: encrypted,
-                },
-            );
-        }
-
-        // 3. Atomically save the updated config
-        self.save().await?;
-        info!(
-            count,
-            "All saved sessions re-encrypted with new master password"
-        );
-        Ok(count)
-    }
-
-    /// Decrypts all saved sessions and exports them to an unencrypted JSON backup file.
-    pub async fn export_decrypted_sessions(
+    /// Decrypts all saved sessions into backup DTOs using `password`.
+    async fn decrypt_all_sessions(
         &self,
         password: &str,
-        out_path: &Path,
-    ) -> Result<usize, OxideError> {
-        let mut backups = Vec::new();
+    ) -> Result<Vec<DecryptedSessionBackup>, OxideError> {
+        let mut backups = Vec::with_capacity(self.data.sessions.len());
         for (phone, persisted) in &self.data.sessions {
             let salt_bytes = URL_SAFE_NO_PAD
                 .decode(&persisted.salt)
@@ -301,6 +239,54 @@ impl OxideConfig {
                 session_hex,
             });
         }
+        Ok(backups)
+    }
+
+    /// Re-encrypts all stored sessions with a new master password.
+    ///
+    /// Decrypts all sessions into memory using `old_password` first to guarantee data integrity,
+    /// then derives new salts and re-encrypts all session strings with `new_password`.
+    pub async fn reencrypt_all_sessions(
+        &mut self,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<usize, OxideError> {
+        if self.data.sessions.is_empty() {
+            return Ok(0);
+        }
+
+        let decrypted_sessions = self.decrypt_all_sessions(old_password).await?;
+        let count = decrypted_sessions.len();
+        for item in decrypted_sessions {
+            let new_salt = crypto::generate_salt()?;
+            let encrypted =
+                crypto::encrypt_string_async(new_password, &new_salt, &item.session_hex).await?;
+            self.data.sessions.insert(
+                item.phone,
+                PersistedSession {
+                    salt: URL_SAFE_NO_PAD.encode(new_salt),
+                    api_id: item.api_id,
+                    api_hash: item.api_hash,
+                    session_string: encrypted,
+                },
+            );
+        }
+
+        self.save().await?;
+        info!(
+            count,
+            "All saved sessions re-encrypted with new master password"
+        );
+        Ok(count)
+    }
+
+    /// Decrypts all saved sessions and exports them to an unencrypted JSON backup file.
+    pub async fn export_decrypted_sessions(
+        &self,
+        password: &str,
+        out_path: &Path,
+    ) -> Result<usize, OxideError> {
+        let backups = self.decrypt_all_sessions(password).await?;
 
         let json =
             serde_json::to_string_pretty(&backups).map_err(ConfigError::JsonSerialization)?;
@@ -399,19 +385,21 @@ impl SessionKeyValidator {
 #[async_trait]
 impl KeyValidator for SessionKeyValidator {
     async fn validate_key(&self, password: &str) -> Result<bool, OxideError> {
-        let Some((salt_b64, session_str)) = self.sessions.first() else {
-            return Ok(true);
-        };
-        let Ok(salt_bytes) = URL_SAFE_NO_PAD.decode(salt_b64) else {
-            return Ok(false);
-        };
-        let Ok(salt) = salt_bytes.try_into() else {
-            return Ok(false);
-        };
-        match crypto::decrypt_string_async(password, &salt, session_str).await {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
+        for (salt_b64, session_str) in &self.sessions {
+            let Ok(salt_bytes) = URL_SAFE_NO_PAD.decode(salt_b64) else {
+                return Ok(false);
+            };
+            let Ok(salt) = salt_bytes.try_into() else {
+                return Ok(false);
+            };
+            if crypto::decrypt_string_async(password, &salt, session_str)
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 }
 
@@ -431,6 +419,41 @@ impl SessionRepository for OxideConfig {
         session: SavedSession,
     ) -> Result<(), OxideError> {
         self.add_session(phone, session).await
+    }
+}
+
+#[async_trait]
+impl SessionVaultRepository for OxideConfig {
+    async fn remove_session(&mut self, phone: &str) -> Result<bool, OxideError> {
+        OxideConfig::remove_session(self, phone).await
+    }
+
+    async fn verify_password(&self, password: &str) -> Result<bool, OxideError> {
+        OxideConfig::verify_password(self, password).await
+    }
+
+    async fn reencrypt_all_sessions(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<usize, OxideError> {
+        OxideConfig::reencrypt_all_sessions(self, current_password, new_password).await
+    }
+
+    async fn export_decrypted_sessions(
+        &self,
+        password: &str,
+        out_path: &Path,
+    ) -> Result<usize, OxideError> {
+        OxideConfig::export_decrypted_sessions(self, password, out_path).await
+    }
+
+    async fn import_decrypted_sessions(
+        &mut self,
+        password: &str,
+        in_path: &Path,
+    ) -> Result<usize, OxideError> {
+        OxideConfig::import_decrypted_sessions(self, password, in_path).await
     }
 }
 

@@ -135,56 +135,8 @@ impl AndroidTermuxFingerprintCollector {
     }
 
     /// Extracts SoC Hardware, Model, or ARM Core information from `/proc/cpuinfo`.
-    ///
-    /// Robust across both older kernels (having `Hardware` / `Processor`) and modern
-    /// GKI (Generic Kernel Image) ARM64 Linux kernels (using `CPU implementer` / `CPU part`).
     pub fn parse_cpuinfo(content: &str) -> Option<String> {
-        let mut hardware = None;
-        let mut model = None;
-        let mut implementer = None;
-        let mut part = None;
-        let mut architecture = None;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("Hardware") && hardware.is_none() {
-                hardware = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            } else if trimmed.starts_with("model name") && model.is_none() {
-                model = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            } else if trimmed.starts_with("Model") && model.is_none() {
-                model = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            } else if trimmed.starts_with("CPU implementer") && implementer.is_none() {
-                implementer = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            } else if trimmed.starts_with("CPU part") && part.is_none() {
-                part = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            } else if trimmed.starts_with("CPU architecture") && architecture.is_none() {
-                architecture = trimmed
-                    .find(':')
-                    .map(|p| trimmed[p + 1..].trim().to_string());
-            }
-        }
-
-        if let Some(h) = hardware {
-            return Some(h);
-        }
-        if let Some(m) = model {
-            return Some(m);
-        }
-        if let (Some(imp), Some(prt)) = (implementer, part) {
-            let arch = architecture.unwrap_or_else(|| "8".into());
-            return Some(format!("arm:imp={imp}:part={prt}:arch={arch}"));
-        }
-        None
+        super::fingerprint::parse_proc_cpuinfo(content, false)
     }
 
     /// Reads SoC identifiers from the standard Android Linux sysfs (`/sys/devices/soc0`).

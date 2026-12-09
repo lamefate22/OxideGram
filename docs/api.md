@@ -896,7 +896,7 @@ flow:step(step_name, config)
 | `ctx:set(key, value)` | `function` | Saves a value in this conversation's session state. |
 | `ctx:get(key[, default])` | `function` | Retrieves a value from this conversation's session state. |
 | `ctx.data` | `table` | Raw key-value session storage table for this conversation. |
-| `ctx.current_step` | `string` | Name of the currently active step. |
+| `ctx.current_step` | `string` | Name of the currently active step (also aliased as `ctx.step`). |
 | `ctx:go_to(step_name)` | `function` | Transitions immediately to another step. |
 | `ctx:reset()` | `function` | Resets the conversation to the initial step. |
 

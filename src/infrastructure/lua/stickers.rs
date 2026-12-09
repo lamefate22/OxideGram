@@ -1,9 +1,11 @@
 //! Telegram sticker resolution, caching, and sending module for Lua automation.
 
 use crate::infrastructure::NETWORK_TIMEOUT;
-use crate::infrastructure::lua::api::{
+use crate::infrastructure::lua::transport::{
     apply_optional_delay, invoke_send_message, invoke_with_flood_wait,
 };
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use grammers_client::Client;
 use grammers_client::message::InputMessage;
 use grammers_session::types::PeerRef;
@@ -74,10 +76,10 @@ impl StickerTarget {
             ));
         }
 
-        // Check if pointing to a local file
+        // Check if pointing to a local file (extension match or an actual file on disk, never a directory)
         let path = Path::new(s);
         let is_ext_match = s.ends_with(".webp") || s.ends_with(".tgs") || s.ends_with(".webm");
-        if is_ext_match || path.exists() {
+        if is_ext_match || path.is_file() {
             return Ok(Self::LocalFile {
                 path: s.to_string(),
                 emoji: None,
@@ -132,12 +134,29 @@ impl StickerTarget {
 
     /// Parses a `StickerTarget` from a Lua table.
     pub fn from_table(t: &Table) -> Result<Self, mlua::Error> {
-        // 1. Direct document pointer
-        if let (Ok(id), Ok(access_hash)) = (t.get::<i64>("id"), t.get::<i64>("access_hash")) {
-            let file_ref: Vec<u8> = t
-                .get::<Vec<u8>>("file_reference")
-                .or_else(|_| t.get::<String>("file_reference").map(String::into_bytes))
-                .unwrap_or_default();
+        // 1. Direct document pointer (supports both `id` and `doc_id` aliases)
+        if let (Ok(id), Ok(access_hash)) = (
+            t.get::<i64>("id").or_else(|_| t.get::<i64>("doc_id")),
+            t.get::<i64>("access_hash"),
+        ) {
+            let file_ref: Vec<u8> = match t.get::<Value>("file_reference") {
+                Ok(Value::String(s)) => {
+                    let s_bytes = s.as_bytes();
+                    if let Ok(text) = std::str::from_utf8(&s_bytes) {
+                        URL_SAFE_NO_PAD
+                            .decode(text)
+                            .or_else(|_| STANDARD.decode(text))
+                            .unwrap_or_else(|_| s_bytes.to_vec())
+                    } else {
+                        s_bytes.to_vec()
+                    }
+                }
+                Ok(Value::Table(arr)) => arr
+                    .sequence_values::<u8>()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
             return Ok(Self::Document {
                 id,
                 access_hash,
@@ -151,15 +170,27 @@ impl StickerTarget {
             return Ok(Self::LocalFile { path, emoji });
         }
 
-        // 3. Sticker set / pack
+        // 3. Sticker set / pack (supports `set`, `pack`, `sticker_set`, `sticker`, `name`)
         let raw_set: Option<String> = t
             .get("set")
             .or_else(|_| t.get("pack"))
             .or_else(|_| t.get("sticker_set"))
+            .or_else(|_| t.get("sticker"))
             .or_else(|_| t.get("name"))
             .ok();
 
         if let Some(raw) = raw_set {
+            let has_explicit_sub = t.contains_key("index")?
+                || t.contains_key("id")?
+                || t.contains_key("emoji")?
+                || t.contains_key("emoticon")?;
+            if !has_explicit_sub
+                && (raw.contains(':') || raw.contains('#'))
+                && !raw.starts_with("http")
+                && !raw.starts_with("tg:")
+            {
+                return Self::from_string(&raw);
+            }
             let set_name = clean_sticker_set_name(&raw);
             let index: Option<usize> = t.get("index").or_else(|_| t.get("id")).ok();
             let emoji: Option<String> = t.get("emoji").or_else(|_| t.get("emoticon")).ok();
@@ -256,7 +287,12 @@ pub fn parse_send_sticker_args(
         Value::String(ref s) => {
             let raw_str = s.to_str()?;
             match a3 {
-                Some(Value::Integer(idx)) if idx >= 1 => {
+                Some(Value::Integer(idx)) => {
+                    if idx < 1 {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Sticker index must be >= 1, got {idx}"
+                        )));
+                    }
                     let set_name = clean_sticker_set_name(&raw_str);
                     let target = StickerTarget::Pack {
                         set_name,
@@ -320,7 +356,12 @@ pub fn parse_reply_sticker_args(
         Value::String(ref s) => {
             let raw_str = s.to_str()?;
             match a2 {
-                Some(Value::Integer(idx)) if idx >= 1 => {
+                Some(Value::Integer(idx)) => {
+                    if idx < 1 {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Sticker index must be >= 1, got {idx}"
+                        )));
+                    }
                     let set_name = clean_sticker_set_name(&raw_str);
                     let target = StickerTarget::Pack {
                         set_name,
@@ -382,113 +423,127 @@ pub async fn resolve_and_send_sticker(
                 ));
             }
 
-            // Check in-memory cache first
-            let cached_set = {
-                let guard = cache.read().await;
-                guard.get(&clean_name).cloned()
-            };
+            let mut retried = false;
+            loop {
+                // Check in-memory cache first
+                let cached_set = {
+                    let guard = cache.read().await;
+                    guard.get(&clean_name).cloned()
+                };
 
-            let set_data = match cached_set {
-                Some(set) => set,
-                None => {
-                    let req = tl::functions::messages::GetStickerSet {
-                        stickerset: tl::enums::InputStickerSet::ShortName(
-                            tl::types::InputStickerSetShortName {
-                                short_name: clean_name.clone(),
-                            },
-                        ),
-                        hash: 0,
-                    };
-                    let res = invoke_with_flood_wait(client, &req).await?;
-                    match res {
-                        tl::enums::messages::StickerSet::Set(set) => {
-                            let mut guard = cache.write().await;
-                            guard.insert(clean_name.clone(), set.clone());
-                            set
+                let set_data = match cached_set {
+                    Some(set) => set,
+                    None => {
+                        let req = tl::functions::messages::GetStickerSet {
+                            stickerset: tl::enums::InputStickerSet::ShortName(
+                                tl::types::InputStickerSetShortName {
+                                    short_name: clean_name.clone(),
+                                },
+                            ),
+                            hash: 0,
+                        };
+                        let res = invoke_with_flood_wait(client, &req).await?;
+                        match res {
+                            tl::enums::messages::StickerSet::Set(set) => {
+                                let mut guard = cache.write().await;
+                                guard.insert(clean_name.clone(), set.clone());
+                                set
+                            }
+                            tl::enums::messages::StickerSet::NotModified => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "Sticker set '{clean_name}' not modified"
+                                )));
+                            }
                         }
-                        tl::enums::messages::StickerSet::NotModified => {
+                    }
+                };
+
+                // Select document from sticker set
+                let doc_tl = if let Some(target_emoji) = emoji {
+                    let target_doc_id = set_data.packs.iter().find_map(|p| {
+                        let tl::enums::StickerPack::Pack(pack) = p;
+                        if !pack.emoticon.is_empty()
+                            && (pack.emoticon == *target_emoji
+                                || pack.emoticon.contains(target_emoji.as_str())
+                                || target_emoji.contains(&pack.emoticon))
+                        {
+                            pack.documents.first().copied()
+                        } else {
+                            None
+                        }
+                    });
+
+                    match target_doc_id {
+                        Some(doc_id) => set_data.documents.iter().find(|d| {
+                            if let tl::enums::Document::Document(doc) = d {
+                                doc.id == doc_id
+                            } else {
+                                false
+                            }
+                        }),
+                        None => {
                             return Err(mlua::Error::RuntimeError(format!(
-                                "Sticker set '{clean_name}' not modified"
+                                "Emoji '{target_emoji}' not found in sticker pack '{clean_name}'"
                             )));
                         }
                     }
-                }
-            };
-
-            // Select document from sticker set
-            let doc_tl = if let Some(target_emoji) = emoji {
-                let target_doc_id = set_data.packs.iter().find_map(|p| {
-                    let tl::enums::StickerPack::Pack(pack) = p;
-                    if pack.emoticon == *target_emoji
-                        || pack.emoticon.contains(target_emoji.as_str())
-                        || target_emoji.contains(&pack.emoticon)
-                    {
-                        pack.documents.first().copied()
-                    } else {
-                        None
-                    }
-                });
-
-                match target_doc_id {
-                    Some(doc_id) => set_data.documents.iter().find(|d| {
-                        if let tl::enums::Document::Document(doc) = d {
-                            doc.id == doc_id
-                        } else {
-                            false
-                        }
-                    }),
-                    None => {
+                } else {
+                    let idx = index.unwrap_or(1);
+                    if idx == 0 || idx > set_data.documents.len() {
                         return Err(mlua::Error::RuntimeError(format!(
-                            "Emoji '{target_emoji}' not found in sticker pack '{clean_name}'"
+                            "Sticker index {idx} out of bounds: pack '{clean_name}' has {} stickers",
+                            set_data.documents.len()
                         )));
                     }
+                    set_data.documents.get(idx - 1)
+                };
+
+                let doc_tl = doc_tl.ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!("Sticker not found in pack '{clean_name}'"))
+                })?;
+
+                let (doc_id, access_hash, file_reference) = match doc_tl {
+                    tl::enums::Document::Document(d) => {
+                        (d.id, d.access_hash, d.file_reference.clone())
+                    }
+                    tl::enums::Document::Empty(_) => {
+                        return Err(mlua::Error::RuntimeError(
+                            "Encountered empty document in sticker set".into(),
+                        ));
+                    }
+                };
+
+                let input_doc = tl::types::InputDocument {
+                    id: doc_id,
+                    access_hash,
+                    file_reference,
+                };
+                let input_media = tl::types::InputMediaDocument {
+                    spoiler: false,
+                    id: tl::enums::InputDocument::Document(input_doc),
+                    ttl_seconds: None,
+                    query: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                };
+
+                let mut msg = InputMessage::new().media(input_media);
+                if let Some(r_id) = reply_to {
+                    msg = msg.reply_to(Some(r_id));
                 }
-            } else {
-                let idx = index.unwrap_or(1);
-                if idx == 0 || idx > set_data.documents.len() {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Sticker index {idx} out of bounds: pack '{clean_name}' has {} stickers",
-                        set_data.documents.len()
-                    )));
+
+                match invoke_send_message(client, peer_ref, msg).await {
+                    Ok(_) => {
+                        info!(target: "oxidegram", "[STICKER] Sent sticker from pack \"{}\"", clean_name);
+                        return Ok(());
+                    }
+                    Err(err) if !retried && err.to_string().contains("FILE_REFERENCE_EXPIRED") => {
+                        retried = true;
+                        cache.write().await.remove(&clean_name);
+                    }
+                    Err(err) => return Err(err),
                 }
-                set_data.documents.get(idx - 1)
-            };
-
-            let doc_tl = doc_tl.ok_or_else(|| {
-                mlua::Error::RuntimeError(format!("Sticker not found in pack '{clean_name}'"))
-            })?;
-
-            let (doc_id, access_hash, file_reference) = match doc_tl {
-                tl::enums::Document::Document(d) => (d.id, d.access_hash, d.file_reference.clone()),
-                tl::enums::Document::Empty(_) => {
-                    return Err(mlua::Error::RuntimeError(
-                        "Encountered empty document in sticker set".into(),
-                    ));
-                }
-            };
-
-            let input_doc = tl::types::InputDocument {
-                id: doc_id,
-                access_hash,
-                file_reference,
-            };
-            let input_media = tl::types::InputMediaDocument {
-                spoiler: false,
-                id: tl::enums::InputDocument::Document(input_doc),
-                ttl_seconds: None,
-                query: None,
-                video_cover: None,
-                video_timestamp: None,
-            };
-
-            let mut msg = InputMessage::new().media(input_media);
-            if let Some(r_id) = reply_to {
-                msg = msg.reply_to(Some(r_id));
             }
-
-            invoke_send_message(client, peer_ref, msg).await?;
-            info!(target: "oxidegram", "[STICKER] Sent sticker from pack \"{}\"", clean_name);
-            Ok(())
         }
         StickerTarget::LocalFile { path, emoji } => {
             let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, client.upload_file(path))
@@ -712,6 +767,34 @@ mod tests {
                 set_name: "Animals".into(),
                 index: None,
                 emoji: Some("🔥".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_sticker_zero_index_is_rejected_and_doc_id_alias_works() {
+        let lua = Lua::new();
+        let s_val = Value::String(lua.create_string("Animals").unwrap());
+        let err = parse_send_sticker_args(
+            Value::Integer(1),
+            Some(s_val),
+            Some(Value::Integer(0)),
+            None,
+        );
+        assert!(err.is_err());
+
+        let tbl = lua.create_table().unwrap();
+        tbl.set("doc_id", 123456i64).unwrap();
+        tbl.set("access_hash", 999i64).unwrap();
+        tbl.set("file_reference", STANDARD.encode(b"ref_bytes"))
+            .unwrap();
+        let target = StickerTarget::from_table(&tbl).unwrap();
+        assert_eq!(
+            target,
+            StickerTarget::Document {
+                id: 123456,
+                access_hash: 999,
+                file_reference: b"ref_bytes".to_vec(),
             }
         );
     }

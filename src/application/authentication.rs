@@ -83,7 +83,7 @@ impl<T> TelegramAuthGateway for T where T: SessionRestorer + InteractiveAuthenti
 
 use crate::application::master_key::MasterKeyProvider;
 
-pub struct LoginService<'a, R, C, G> {
+pub struct LoginService<'a, R: ?Sized, C: ?Sized, G> {
     sessions: &'a mut R,
     console: &'a C,
     telegram: &'a G,
@@ -92,8 +92,8 @@ pub struct LoginService<'a, R, C, G> {
 
 impl<'a, R, C, G> LoginService<'a, R, C, G>
 where
-    R: SessionRepository,
-    C: LoginConsole,
+    R: SessionRepository + ?Sized,
+    C: LoginConsole + ?Sized,
     G: TelegramAuthGateway,
 {
     pub fn new(sessions: &'a mut R, console: &'a C, telegram: &'a G) -> Self {
@@ -138,6 +138,8 @@ where
             self.console
                 .ask_password("Enter your decryption password:")
                 .map_err(AuthError::UiError)?
+                .trim()
+                .to_string()
         };
         let session = self
             .sessions
@@ -191,6 +193,8 @@ where
             self.console
                 .ask_password("Enter your encryption password:")
                 .map_err(AuthError::UiError)?
+                .trim()
+                .to_string()
         };
         let session = self
             .telegram

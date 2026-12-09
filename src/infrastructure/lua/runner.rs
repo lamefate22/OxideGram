@@ -9,6 +9,7 @@ use crate::infrastructure::lua::api::{
 };
 use crate::infrastructure::lua::backend::{GrammersLiveBackend, TelegramBackend};
 use crate::infrastructure::lua::buttons::{ReplyMarkupAction, parse_reply_markup_action};
+use crate::infrastructure::lua::hot_reload::ScriptHotReloader;
 use crate::infrastructure::{IO_TIMEOUT, NETWORK_TIMEOUT};
 use grammers_client::Client;
 use grammers_client::update::Update;
@@ -16,7 +17,6 @@ use grammers_mtsender::UpdatesConfiguration;
 use grammers_session::types::{PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use mlua::{Function, Lua, RegistryKey};
-use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,15 +79,13 @@ impl LuaBotRunner {
         })
     }
 
-    /// Loads and evaluates a `.lua` bot script file, exposing global `ox` table helper functions.
-    pub async fn load_script<P: AsRef<Path>>(&mut self, script_path: P) -> Result<(), OxideError> {
-        let path = script_path.as_ref().to_path_buf();
-        self.script_path = Some(path.clone());
-        let content = tokio::time::timeout(IO_TIMEOUT, tokio::fs::read_to_string(&path))
+    /// Shared internal loader evaluating a script file into the runner's Lua state.
+    async fn evaluate_script_file(&mut self, path: &Path) -> Result<usize, OxideError> {
+        let content = tokio::time::timeout(IO_TIMEOUT, tokio::fs::read_to_string(path))
             .await
             .map_err(|_| ScriptError::Timeout("Read script file timed out".to_string()))?
             .map_err(|source| ScriptError::ScriptIo {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 source,
             })?;
 
@@ -114,59 +112,32 @@ impl LuaBotRunner {
             .exec()
             .map_err(ScriptError::LuaError)?;
 
-        let handler_count = self.message_handlers.lock().await.len();
+        Ok(self.message_handlers.lock().await.len())
+    }
+
+    /// Loads and evaluates a `.lua` bot script file, exposing global `ox` table helper functions.
+    pub async fn load_script<P: AsRef<Path>>(&mut self, script_path: P) -> Result<(), OxideError> {
+        let path = script_path.as_ref().to_path_buf();
+        self.script_path = Some(path.clone());
+        let handler_count = self.evaluate_script_file(&path).await?;
         info!(path = %path.display(), handler_count, "Lua script loaded");
         Ok(())
     }
 
     /// Reloads the bot script without terminating the Telegram session or update connection.
     pub async fn reload_script(&mut self) -> Result<(), OxideError> {
-        let Some(ref path) = self.script_path else {
+        let Some(path) = self.script_path.clone() else {
             return Err(
                 ScriptError::Runtime("No script path configured for hot reload".into()).into(),
             );
         };
 
-        let content = tokio::time::timeout(IO_TIMEOUT, tokio::fs::read_to_string(path))
-            .await
-            .map_err(|_| ScriptError::Timeout("Read script file timed out".to_string()))?
-            .map_err(|source| ScriptError::ScriptIo {
-                path: path.clone(),
-                source,
-            })?;
-
-        // Cancel existing timers and flush channel
         self.timer_hub.cancel_all();
         while self.timer_rx.try_recv().is_ok() {}
         self.message_handlers.lock().await.clear();
-
-        // Fresh Lua state
         self.lua = Lua::new();
 
-        let script_stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("default");
-        let storage =
-            crate::infrastructure::lua::storage::BotStorage::open("data/storage", script_stem)
-                .await;
-
-        register_ox_table(
-            &self.lua,
-            Arc::clone(&self.backend),
-            Arc::clone(&self.message_handlers),
-            Arc::clone(&self.console),
-            self.stop_tx.clone(),
-            Arc::clone(&self.timer_hub),
-            storage,
-        )?;
-
-        self.lua
-            .load(&content)
-            .exec()
-            .map_err(ScriptError::LuaError)?;
-
-        let handler_count = self.message_handlers.lock().await.len();
+        let handler_count = self.evaluate_script_file(&path).await?;
         info!(path = %path.display(), handler_count, "Lua script hot-reloaded successfully");
         Ok(())
     }
@@ -231,94 +202,88 @@ impl LuaBotRunner {
         });
 
         // Setup filesystem watcher for hot reload if a script file was specified
-        let (fs_tx, mut fs_rx) = mpsc::channel::<notify::Result<notify::Event>>(16);
-        let mut _watcher = None;
-        if let Some(ref path) = self.script_path {
-            let tx = fs_tx.clone();
-            match notify::recommended_watcher(move |res| {
-                let _ = tx.blocking_send(res);
-            }) {
-                Ok(mut w) => {
-                    let watch_target = path.parent().unwrap_or(path);
-                    if let Err(e) = w.watch(watch_target, RecursiveMode::NonRecursive) {
-                        warn!(error = %e, "Failed to watch directory for script changes");
-                    } else {
-                        info!(path = %watch_target.display(), "Hot-reload watcher activated");
-                        _watcher = Some(w);
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "Failed to initialize filesystem watcher");
-                }
-            }
-        }
+        let mut hot_reloader = ScriptHotReloader::watch(self.script_path.as_deref());
 
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
-        loop {
-            if *stop_rx.borrow() {
-                info!("Bot event loop stopped by Lua script");
-                break;
-            }
-
-            tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_ok() && *stop_rx.borrow() {
-                        info!("Bot event loop stopped by Lua script");
-                        break;
-                    }
-                    continue;
-                }
-                signal = &mut ctrl_c => {
-                    match signal {
-                        Ok(()) => info!("Bot event loop stopped by Ctrl+C"),
-                        Err(error) => warn!(error = %error, "Failed to listen for Ctrl+C"),
-                    }
-                    self.stop_tx.send_replace(true);
+        let loop_res: Result<(), OxideError> = async {
+            loop {
+                if *stop_rx.borrow() {
+                    info!("Bot event loop stopped by shutdown signal");
                     break;
                 }
-                Some(timer_key) = self.timer_rx.recv() => {
-                    if let Ok(func) = self.lua.registry_value::<Function>(&timer_key)
-                        && let Err(err) = func.call_async::<()>(()).await
-                    {
-                        error!(error = %err, "Lua timer callback execution failed");
+
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_ok() && *stop_rx.borrow() {
+                            info!("Bot event loop stopped by Lua script or cluster");
+                            break;
+                        }
+                        continue;
                     }
-                }
-                Some(fs_res) = fs_rx.recv() => {
-                    if let Ok(event) = fs_res
-                        && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
-                    {
-                        let target_name = self.script_path.as_ref().and_then(|p| p.file_name());
-                        let matches_target = event.paths.iter().any(|p| p.file_name() == target_name);
-                        if matches_target {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            while fs_rx.try_recv().is_ok() {}
-                            info!("Script change detected. Initiating hot-reload...");
-                            if let Err(err) = self.reload_script().await {
-                                error!(error = %err, "Failed to hot-reload bot script");
+                    signal = &mut ctrl_c => {
+                        match signal {
+                            Ok(()) => info!("Bot event loop stopped by Ctrl+C"),
+                            Err(error) => warn!(error = %error, "Failed to listen for Ctrl+C"),
+                        }
+                        self.stop_tx.send_replace(true);
+                        break;
+                    }
+                    Some(timer_key) = self.timer_rx.recv() => {
+                        if let Ok(func) = self.lua.registry_value::<Function>(&timer_key)
+                            && let Err(err) = func.call_async::<()>(()).await
+                        {
+                            error!(error = %err, "Lua timer callback execution failed");
+                        }
+                    }
+                    true = hot_reloader.wait_change() => {
+                        info!("Script change detected. Initiating hot-reload...");
+                        if let Err(err) = self.reload_script().await {
+                            error!(error = %err, "Failed to hot-reload bot script");
+                        }
+                    }
+                    update = update_rx.recv() => {
+                        let Some(update) = update else {
+                            warn!("Update receiver channel closed");
+                            break;
+                        };
+
+                        if let Update::NewMessage(message) = update {
+                            let mut dispatch_stop_rx = stop_rx.clone();
+                            let dispatch_fut = self.dispatch_message(message, &stop_rx);
+                            tokio::select! {
+                                biased;
+                                _ = dispatch_stop_rx.changed() => {
+                                    if *dispatch_stop_rx.borrow() {
+                                        info!("Bot event loop aborted mid-handler by stop signal");
+                                        break;
+                                    }
+                                }
+                                signal = &mut ctrl_c => {
+                                    match signal {
+                                        Ok(()) => info!("Bot event loop stopped by Ctrl+C during handler execution"),
+                                        Err(error) => warn!(error = %error, "Failed to listen for Ctrl+C"),
+                                    }
+                                    self.stop_tx.send_replace(true);
+                                    break;
+                                }
+                                res = dispatch_fut => {
+                                    res?;
+                                }
                             }
                         }
                     }
                 }
-                update = update_rx.recv() => {
-                    let Some(update) = update else {
-                        warn!("Update receiver channel closed");
-                        break;
-                    };
-
-                    if let Update::NewMessage(message) = update {
-                        self.dispatch_message(message, &stop_rx).await?;
-                    }
-                }
             }
-        }
+            Ok(())
+        }.await;
 
         self.timer_hub.cancel_all();
         self.stop_tx.send_replace(true);
         let _ = reader_handle.await;
-        Ok(())
+        loop_res
     }
 
     /// Dispatches a single incoming Telegram message to registered Lua handlers matching filters.
@@ -335,12 +300,74 @@ impl LuaBotRunner {
             handlers.clone()
         };
 
-        let text = message.text().to_string();
         let Some(chat_id) = message.peer_id().bare_id() else {
             warn!("Skipping message with unresolved chat ID");
             return Ok(());
         };
 
+        let text = message.text();
+        let sender_id = message.sender_id().and_then(|id| id.bare_id()).unwrap_or(0);
+        let outgoing = message.outgoing();
+        let incoming = !outgoing;
+        let chat_type = match message.peer_id().kind() {
+            PeerKind::User => ChatType::Private,
+            PeerKind::Chat => ChatType::Group,
+            PeerKind::Channel => ChatType::Channel,
+        };
+
+        let chat_id_typed = ChatId::new(chat_id);
+        let context = MessageContext {
+            text,
+            chat_id: chat_id_typed,
+            sender_id: SenderId::new(sender_id),
+            incoming,
+            chat_type,
+        };
+
+        // Fast-Reject Phase 1 (pure CPU, zero network calls): check registered filters first
+        let matching_handlers: Vec<(&RegisteredHandler, FilterMatchResult)> = handlers_snapshot
+            .iter()
+            .filter_map(|item| {
+                if let Some(ref filter) = item.filter {
+                    filter.match_context(&context).map(|res| (item, res))
+                } else {
+                    Some((item, FilterMatchResult::default()))
+                }
+            })
+            .collect();
+
+        // Keep persistent reply keyboards up to date only for chats any handler might actually listen to
+        let chat_potentially_watched = !matching_handlers.is_empty()
+            || handlers_snapshot.iter().any(|h| {
+                h.filter
+                    .as_ref()
+                    .and_then(|f| f.chats.as_ref())
+                    .is_none_or(|ids| ids.contains(&chat_id_typed))
+            });
+
+        if matching_handlers.is_empty() {
+            if chat_potentially_watched {
+                match parse_reply_markup_action(message.reply_markup().as_ref()) {
+                    ReplyMarkupAction::ReplyKeyboard(reply_markup) => {
+                        self.chat_markups
+                            .write()
+                            .await
+                            .insert(chat_id, reply_markup);
+                    }
+                    ReplyMarkupAction::HideKeyboard => {
+                        self.chat_markups.write().await.remove(&chat_id);
+                    }
+                    _ => {}
+                }
+            }
+            debug!(
+                chat_id,
+                sender_id, "No Lua message filters matched (fast-rejected)"
+            );
+            return Ok(());
+        }
+
+        // Fast-Reject passed: resolve and cache PeerRef only when a Lua handler will actually run
         let peer_ref_res = tokio::time::timeout(NETWORK_TIMEOUT, message.peer_ref()).await;
         let peer_ref = match peer_ref_res {
             Ok(Ok(Some(peer_ref))) => peer_ref,
@@ -362,30 +389,14 @@ impl LuaBotRunner {
         };
 
         self.peer_refs.write().await.insert(chat_id, peer_ref);
-        let sender_id = message.sender_id().and_then(|id| id.bare_id()).unwrap_or(0);
-        let outgoing = message.outgoing();
-        let incoming = !outgoing;
-        let chat_type = match message.peer_id().kind() {
-            PeerKind::User => ChatType::Private,
-            PeerKind::Chat => ChatType::Group,
-            PeerKind::Channel => ChatType::Channel,
-        };
 
         debug!(
             chat_id,
             sender_id,
             incoming,
             text_len = text.len(),
-            "Telegram message received"
+            "Telegram message matched"
         );
-
-        let context = MessageContext {
-            text: &text,
-            chat_id: ChatId::new(chat_id),
-            sender_id: SenderId::new(sender_id),
-            incoming,
-            chat_type,
-        };
 
         let markup_action = parse_reply_markup_action(message.reply_markup().as_ref());
         let effective_markup = match markup_action {
@@ -417,28 +428,20 @@ impl LuaBotRunner {
                 .unwrap_or_default(),
         };
 
-        let matching_handlers: Vec<(&RegisteredHandler, FilterMatchResult)> = handlers_snapshot
-            .iter()
-            .filter_map(|item| {
-                if let Some(ref filter) = item.filter {
-                    filter.match_context(&context).map(|res| (item, res))
-                } else {
-                    Some((item, FilterMatchResult::default()))
-                }
-            })
-            .collect();
-
-        if matching_handlers.is_empty() {
-            debug!(chat_id, sender_id, "No Lua message filters matched");
-            return Ok(());
-        }
+        let clean = text.replace(['\r', '\n'], " ");
+        let snippet = if clean.chars().count() > 40 {
+            let s: String = clean.chars().take(40).collect();
+            format!("{s}...")
+        } else {
+            clean
+        };
 
         for (item, match_result) in matching_handlers {
             let event_table = create_event_table(
                 &self.lua,
                 Arc::clone(&self.backend),
                 message.id(),
-                &text,
+                text,
                 chat_id,
                 sender_id,
                 incoming,
@@ -448,15 +451,7 @@ impl LuaBotRunner {
                 &match_result,
             )?;
 
-            let clean = text.replace(['\r', '\n'], " ");
-            let snippet = if clean.chars().count() > 40 {
-                let s: String = clean.chars().take(40).collect();
-                format!("{s}...")
-            } else {
-                clean
-            };
             debug!(target: "oxidegram", "[MSG] [{chat_id}] \"{snippet}\"");
-
             debug!(chat_id, sender_id, "Running Lua message handler");
             if let Ok(func) = self.lua.registry_value::<Function>(&item.callback_key)
                 && let Err(err) = func.call_async::<()>(event_table).await
@@ -474,6 +469,10 @@ impl LuaBotRunner {
 
 #[async_trait::async_trait]
 impl crate::application::automation::BotRunnerInstance for LuaBotRunner {
+    fn stop_sender(&self) -> watch::Sender<bool> {
+        self.stop_tx.clone()
+    }
+
     async fn run_event_loop(&mut self) -> Result<(), OxideError> {
         self.run_event_loop().await
     }

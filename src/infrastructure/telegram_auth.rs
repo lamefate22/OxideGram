@@ -13,12 +13,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::SenderPool;
+use grammers_mtsender::{SenderPool, SenderPoolHandle};
 use grammers_session::storages::SqliteSession;
 use grammers_session::updates::UpdatesLike;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 /// RAII guard that ensures unencrypted temporary SQLite session files
@@ -56,12 +57,42 @@ impl SessionFileGuard {
             }
         }
         let shm = path.with_extension("session-shm");
-        if shm.exists() {
-            let _ = std::fs::remove_file(&shm);
+        if shm.exists()
+            && let Err(e) = std::fs::remove_file(&shm)
+        {
+            warn!(path = %shm.display(), error = %e, "Failed to remove session SHM file");
         }
         let wal = path.with_extension("session-wal");
-        if wal.exists() {
-            let _ = std::fs::remove_file(&wal);
+        if wal.exists()
+            && let Err(e) = std::fs::remove_file(&wal)
+        {
+            warn!(path = %wal.display(), error = %e, "Failed to remove session WAL file");
+        }
+    }
+
+    /// Asynchronous cleanup avoiding blocking sleeps on Tokio runtime threads.
+    pub async fn cleanup_async(path: &Path) {
+        let mut attempts = 0;
+        while tokio::fs::try_exists(path).await.unwrap_or(false) && attempts < 5 {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => break,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts == 5 {
+                        warn!(path = %path.display(), error = %e, "Failed to remove plaintext session file after retries");
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+        for ext in ["session-shm", "session-wal"] {
+            let aux = path.with_extension(ext);
+            if tokio::fs::try_exists(&aux).await.unwrap_or(false)
+                && let Err(e) = tokio::fs::remove_file(&aux).await
+            {
+                warn!(path = %aux.display(), error = %e, "Failed to remove SQLite auxiliary file");
+            }
         }
     }
 }
@@ -81,6 +112,24 @@ pub struct AuthenticatedClient {
     pub phone: String,
     pub session_password: Option<String>,
     pub session_guard: Option<SessionFileGuard>,
+    pool_handle: SenderPoolHandle,
+    runner_task: Option<JoinHandle<()>>,
+}
+
+impl AuthenticatedClient {
+    /// Gracefully stops the underlying MTProto sender pool and awaits its completion
+    /// so SQLite file handles are released cleanly before re-encrypting the `.session` file.
+    pub async fn shutdown(&mut self) {
+        self.pool_handle.quit();
+        if let Some(task) = self.runner_task.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+        }
+    }
+
+    /// Takes ownership of the shutdown primitives (`SenderPoolHandle` + runner task) for deferred teardown.
+    pub fn take_pool_shutdown(&mut self) -> (SenderPoolHandle, Option<JoinHandle<()>>) {
+        (self.pool_handle.clone(), self.runner_task.take())
+    }
 }
 
 pub struct PendingLogin {
@@ -92,6 +141,14 @@ pub struct PendingLogin {
     phone: String,
     updates: mpsc::Receiver<UpdatesLike>,
     session_guard: Option<SessionFileGuard>,
+    pool_handle: SenderPoolHandle,
+    runner_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        self.pool_handle.quit();
+    }
 }
 
 #[derive(Default)]
@@ -107,7 +164,7 @@ impl GrammersAuthGateway {
         repository: &mut (impl SessionRepository + ?Sized),
     ) -> Result<(), OxideError> {
         let path = session_path(phone);
-        if path.exists() {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             let bytes = tokio::time::timeout(IO_TIMEOUT, tokio::fs::read(&path))
                 .await
                 .map_err(|_| AuthError::Timeout("Read SQLite session file".to_string()))?
@@ -136,8 +193,8 @@ impl GrammersAuthGateway {
                 .await?;
             info!(phone = %PhoneNumber::new(phone).masked(), "Persisted and re-encrypted session to repository");
 
-            // Clean up plaintext SQLite file and temporary WAL/SHM files
-            SessionFileGuard::cleanup_sync(&path);
+            // Clean up plaintext SQLite file and temporary WAL/SHM files asynchronously
+            SessionFileGuard::cleanup_async(&path).await;
             info!(phone = %PhoneNumber::new(phone).masked(), "Cleaned up plaintext temporary session files");
         }
         Ok(())
@@ -147,7 +204,15 @@ impl GrammersAuthGateway {
 async fn connect_session(
     path: &Path,
     api_id: i32,
-) -> Result<(Client, mpsc::Receiver<UpdatesLike>), OxideError> {
+) -> Result<
+    (
+        Client,
+        mpsc::Receiver<UpdatesLike>,
+        SenderPoolHandle,
+        JoinHandle<()>,
+    ),
+    OxideError,
+> {
     let session = tokio::time::timeout(IO_TIMEOUT, SqliteSession::open(path))
         .await
         .map_err(|_| AuthError::Timeout("Open SQLite session".to_string()))?
@@ -158,15 +223,21 @@ async fn connect_session(
         updates,
         ..
     } = SenderPool::new(Arc::new(session), api_id);
-    tokio::spawn(runner.run());
-    Ok((Client::new(handle), updates))
+    let thin_handle = handle.thin.clone();
+    let runner_task = tokio::spawn(runner.run());
+    Ok((Client::new(handle), updates, thin_handle, runner_task))
 }
 
 fn session_path(phone: &str) -> PathBuf {
     let clean_phone = PhoneNumber::new(phone).clean_digits();
+    let safe_name = if clean_phone.is_empty() {
+        "session".to_string()
+    } else {
+        clean_phone
+    };
     PathBuf::from("data")
         .join("sessions")
-        .join(format!("{clean_phone}.session"))
+        .join(format!("{safe_name}.session"))
 }
 
 impl ConnectedSession for GrammersAuthGateway {
@@ -205,7 +276,8 @@ impl SessionRestorer for GrammersAuthGateway {
             .map_err(|_| AuthError::Timeout("Write session file".to_string()))?
             .map_err(|error| AuthError::SessionStorage(error.to_string()))?;
         let guard = SessionFileGuard::new(path.clone());
-        let (client, updates) = connect_session(&path, session.api_id.raw()).await?;
+        let (client, updates, pool_handle, runner_task) =
+            connect_session(&path, session.api_id.raw()).await?;
         info!(phone = %PhoneNumber::new(phone).masked(), "Saved-session login completed");
         Ok(AuthenticatedClient {
             client,
@@ -213,6 +285,8 @@ impl SessionRestorer for GrammersAuthGateway {
             phone: phone.to_string(),
             session_password: Some(password.to_string()),
             session_guard: Some(guard),
+            pool_handle,
+            runner_task: Some(runner_task),
         })
     }
 }
@@ -237,7 +311,7 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
                 .map_err(|error| AuthError::SessionStorage(error.to_string()))?;
         }
         let guard = SessionFileGuard::new(path.clone());
-        let (client, updates) = connect_session(&path, api_id).await?;
+        let (client, updates, pool_handle, runner_task) = connect_session(&path, api_id).await?;
         let token =
             tokio::time::timeout(NETWORK_TIMEOUT, client.request_login_code(phone, api_hash))
                 .await
@@ -253,6 +327,8 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
             phone: phone.to_string(),
             updates,
             session_guard: Some(guard),
+            pool_handle,
+            runner_task: Some(runner_task),
         })
     }
 
@@ -319,11 +395,13 @@ impl InteractiveAuthenticator for GrammersAuthGateway {
 
     fn complete(&self, mut pending: Self::PendingLogin, password: &str) -> Self::Connected {
         AuthenticatedClient {
-            client: pending.client,
-            updates: pending.updates,
-            phone: pending.phone,
+            client: pending.client.clone(),
+            updates: std::mem::replace(&mut pending.updates, mpsc::channel(1).1),
+            phone: pending.phone.clone(),
             session_password: Some(password.to_string()),
             session_guard: pending.session_guard.take(),
+            pool_handle: pending.pool_handle.clone(),
+            runner_task: pending.runner_task.take(),
         }
     }
 }

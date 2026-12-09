@@ -14,6 +14,7 @@ use tracing::{debug, error, warn};
 pub struct BotStorage {
     file_path: PathBuf,
     data: Arc<RwLock<BTreeMap<String, JsonValue>>>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BotStorage {
@@ -30,7 +31,7 @@ impl BotStorage {
         let file_path = dir.join(format!("{clean_name}.json"));
 
         let mut initial_data = BTreeMap::new();
-        if file_path.exists() {
+        if tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
             match tokio::time::timeout(IO_TIMEOUT, tokio::fs::read_to_string(&file_path)).await {
                 Ok(Ok(content)) => {
                     match serde_json::from_str::<BTreeMap<String, JsonValue>>(&content) {
@@ -63,11 +64,13 @@ impl BotStorage {
         Self {
             file_path,
             data: Arc::new(RwLock::new(initial_data)),
+            flush_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    /// Persists the current in-memory state to disk as pretty JSON atomically.
+    /// Persists the current in-memory state to disk as pretty JSON atomically and serialized.
     pub async fn flush(&self) -> Result<(), String> {
+        let _flush_guard = self.flush_lock.lock().await;
         let json = {
             let guard = self.data.read().await;
             serde_json::to_string_pretty(&*guard)
@@ -152,8 +155,22 @@ pub fn lua_to_json(val: Value) -> Result<JsonValue, mlua::Error> {
         }
         Value::Table(t) => {
             let len = t.raw_len();
-            if len > 0 {
-                let mut list = Vec::new();
+            let mut is_pure_array = len > 0;
+            let mut total_keys = 0usize;
+
+            for pair in t.pairs::<Value, Value>() {
+                let (k, _) = pair?;
+                total_keys += 1;
+                if is_pure_array {
+                    match k {
+                        Value::Integer(i) if i >= 1 && (i as usize) <= len => {}
+                        _ => is_pure_array = false,
+                    }
+                }
+            }
+
+            if is_pure_array && total_keys == len {
+                let mut list = Vec::with_capacity(len);
                 for i in 1..=len {
                     let item: Value = t.raw_get(i)?;
                     list.push(lua_to_json(item)?);
@@ -161,9 +178,21 @@ pub fn lua_to_json(val: Value) -> Result<JsonValue, mlua::Error> {
                 Ok(JsonValue::Array(list))
             } else {
                 let mut map = serde_json::Map::new();
-                for pair in t.pairs::<String, Value>() {
+                for pair in t.pairs::<Value, Value>() {
                     let (k, v) = pair?;
-                    map.insert(k, lua_to_json(v)?);
+                    let key_str = match k {
+                        Value::String(s) => s.to_str()?.to_string(),
+                        Value::Integer(i) => i.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Boolean(b) => b.to_string(),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "Unsupported table key type for storage serialization: {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    map.insert(key_str, lua_to_json(v)?);
                 }
                 Ok(JsonValue::Object(map))
             }
@@ -435,5 +464,20 @@ mod tests {
         let res: bool = lua.load(script).eval_async().await.unwrap();
         assert!(res);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[test]
+    fn test_lua_to_json_preserves_mixed_table_keys() {
+        let lua = Lua::new();
+        let pure_arr: Value = lua.load(r#"return { "a", "b", "c" }"#).eval().unwrap();
+        assert_eq!(
+            lua_to_json(pure_arr).unwrap(),
+            serde_json::json!(["a", "b", "c"])
+        );
+
+        let mixed: Value = lua.load(r#"return { "a", flag = true }"#).eval().unwrap();
+        let json = lua_to_json(mixed).unwrap();
+        assert_eq!(json.get("1"), Some(&serde_json::json!("a")));
+        assert_eq!(json.get("flag"), Some(&serde_json::json!(true)));
     }
 }

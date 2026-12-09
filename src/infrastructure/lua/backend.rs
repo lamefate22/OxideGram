@@ -4,15 +4,13 @@
 //! 1. `GrammersLiveBackend`: Live MTProto communication using `grammers-client`
 //! 2. `SimulatorBackend`: Mock offline dry-run execution logging actions to terminal
 
-use crate::application::automation::BotConsole;
-use crate::domain::automation::MessageMarkup;
 use crate::errors::{OxideError, ScriptError};
 use crate::infrastructure::NETWORK_TIMEOUT;
-use crate::infrastructure::lua::api::{
+use crate::infrastructure::lua::stickers::{StickerCache, StickerTarget, resolve_and_send_sticker};
+use crate::infrastructure::lua::transport::{
     apply_optional_delay, build_input_message, invoke_send_message, invoke_with_flood_wait,
     resolve_peer_ref,
 };
-use crate::infrastructure::lua::stickers::{StickerCache, StickerTarget, resolve_and_send_sticker};
 use async_trait::async_trait;
 use grammers_client::Client;
 use grammers_client::message::InputMessage;
@@ -142,7 +140,7 @@ pub trait TelegramBackend: Send + Sync + 'static {
     ) -> Result<(), OxideError>;
 
     /// Sends typing / action indicator to chat.
-    async fn send_typing(&self, chat_id: i64) -> Result<(), OxideError>;
+    async fn send_typing(&self, chat_id: i64, action: Option<&str>) -> Result<(), OxideError>;
 
     /// Retrieves current bot/user account details.
     async fn get_me(&self) -> Result<BotUserInfo, OxideError>;
@@ -210,7 +208,17 @@ impl TelegramBackend for GrammersLiveBackend {
         parse_mode: Option<&str>,
         delay: Option<f64>,
     ) -> Result<i32, OxideError> {
+        // Validate media_type and resolve target peer BEFORE uploading potentially large files
+        if !matches!(media_type, "image" | "document" | "audio" | "voice") {
+            return Err(OxideError::from(ScriptError::Runtime(format!(
+                "Unknown media type: {media_type}"
+            ))));
+        }
+
         apply_optional_delay(delay).await;
+        let peer_ref = resolve_peer_ref(&self.client, &self.peer_refs, chat_id)
+            .await
+            .map_err(ScriptError::LuaError)?;
 
         let uploaded = tokio::time::timeout(NETWORK_TIMEOUT, self.client.upload_file(path))
             .await
@@ -240,20 +248,13 @@ impl TelegramBackend for GrammersLiveBackend {
                 }
             }
             "voice" => InputMessage::new().file(uploaded).mime_type("audio/ogg"),
-            _ => {
-                return Err(OxideError::from(ScriptError::Runtime(format!(
-                    "Unknown media type: {media_type}"
-                ))));
-            }
+            _ => unreachable!("media_type validated above"),
         };
 
         if let Some(reply_id) = reply_to {
             input_msg = input_msg.reply_to(Some(reply_id));
         }
 
-        let peer_ref = resolve_peer_ref(&self.client, &self.peer_refs, chat_id)
-            .await
-            .map_err(ScriptError::LuaError)?;
         let sent = invoke_send_message(&self.client, peer_ref, input_msg)
             .await
             .map_err(ScriptError::LuaError)?;
@@ -466,16 +467,47 @@ impl TelegramBackend for GrammersLiveBackend {
         Ok(())
     }
 
-    async fn send_typing(&self, chat_id: i64) -> Result<(), OxideError> {
+    async fn send_typing(&self, chat_id: i64, action: Option<&str>) -> Result<(), OxideError> {
         let peer_ref = resolve_peer_ref(&self.client, &self.peer_refs, chat_id)
             .await
             .map_err(ScriptError::LuaError)?;
         let input_peer = tl::enums::InputPeer::from(&peer_ref);
 
+        let tl_action = match action.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("typing") => tl::enums::SendMessageAction::SendMessageTypingAction,
+            Some("cancel") => tl::enums::SendMessageAction::SendMessageCancelAction,
+            Some("record_video") => tl::enums::SendMessageAction::SendMessageRecordVideoAction,
+            Some("upload_video") => tl::enums::SendMessageAction::SendMessageUploadVideoAction(
+                tl::types::SendMessageUploadVideoAction { progress: 0 },
+            ),
+            Some("record_voice") | Some("record_audio") => {
+                tl::enums::SendMessageAction::SendMessageRecordAudioAction
+            }
+            Some("upload_voice") | Some("upload_audio") => {
+                tl::enums::SendMessageAction::SendMessageUploadAudioAction(
+                    tl::types::SendMessageUploadAudioAction { progress: 0 },
+                )
+            }
+            Some("upload_photo") => tl::enums::SendMessageAction::SendMessageUploadPhotoAction(
+                tl::types::SendMessageUploadPhotoAction { progress: 0 },
+            ),
+            Some("upload_document") => {
+                tl::enums::SendMessageAction::SendMessageUploadDocumentAction(
+                    tl::types::SendMessageUploadDocumentAction { progress: 0 },
+                )
+            }
+            Some("choose_sticker") => tl::enums::SendMessageAction::SendMessageChooseStickerAction,
+            Some(other) => {
+                return Err(
+                    ScriptError::Runtime(format!("Unknown send_typing action '{other}'")).into(),
+                );
+            }
+        };
+
         let req = tl::functions::messages::SetTyping {
             peer: input_peer,
             top_msg_id: None,
-            action: tl::enums::SendMessageAction::SendMessageTypingAction,
+            action: tl_action,
         };
 
         let _ = invoke_with_flood_wait(&self.client, &req).await;
@@ -502,21 +534,22 @@ impl TelegramBackend for GrammersLiveBackend {
             .await
             .map_err(|_| ScriptError::Timeout("get_chat timed out".into()))?
         {
-            if let Some(id) = dialog.peer_id().bare_id()
-                && id == chat_id
-            {
-                let peer = dialog.peer();
-                let chat_type = match peer {
-                    grammers_client::peer::Peer::User(_) => "private",
-                    grammers_client::peer::Peer::Group(_) => "group",
-                    grammers_client::peer::Peer::Channel(_) => "channel",
-                    grammers_client::peer::Peer::Community(_) => "community",
-                };
-                return Ok(BotChatInfo {
-                    id,
-                    name: peer.name().unwrap_or_default().to_string(),
-                    chat_type: chat_type.to_string(),
-                });
+            if let Some(id) = dialog.peer_id().bare_id() {
+                self.peer_refs.write().await.insert(id, dialog.peer_ref());
+                if id == chat_id {
+                    let peer = dialog.peer();
+                    let chat_type = match peer {
+                        grammers_client::peer::Peer::User(_) => "private",
+                        grammers_client::peer::Peer::Group(_) => "group",
+                        grammers_client::peer::Peer::Channel(_) => "channel",
+                        grammers_client::peer::Peer::Community(_) => "community",
+                    };
+                    return Ok(BotChatInfo {
+                        id,
+                        name: peer.name().unwrap_or_default().to_string(),
+                        chat_type: chat_type.to_string(),
+                    });
+                }
             }
         }
 
@@ -534,16 +567,18 @@ impl TelegramBackend for GrammersLiveBackend {
 
 /// Offline dry-run backend intercepting calls and rendering styled logs to console.
 pub struct SimulatorBackend {
-    _console: Arc<dyn BotConsole>,
-    _active_markup: Arc<RwLock<MessageMarkup>>,
     next_msg_id: AtomicI32,
 }
 
+impl Default for SimulatorBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimulatorBackend {
-    pub fn new(console: Arc<dyn BotConsole>, active_markup: Arc<RwLock<MessageMarkup>>) -> Self {
+    pub fn new() -> Self {
         Self {
-            _console: console,
-            _active_markup: active_markup,
             next_msg_id: AtomicI32::new(100),
         }
     }
@@ -748,8 +783,9 @@ impl TelegramBackend for SimulatorBackend {
         Ok(())
     }
 
-    async fn send_typing(&self, chat_id: i64) -> Result<(), OxideError> {
-        println!("  \x1b[34m[BOT TYPING]\x1b[0m Chat: {chat_id} is typing...");
+    async fn send_typing(&self, chat_id: i64, action: Option<&str>) -> Result<(), OxideError> {
+        let act = action.unwrap_or("typing");
+        println!("  \x1b[34m[BOT ACTION]\x1b[0m Chat: {chat_id} | Action: {act}...");
         Ok(())
     }
 

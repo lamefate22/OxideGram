@@ -20,7 +20,7 @@ use tracing::{info, warn};
 /// 5. Interactive console prompt with optional "Remember on this device" enrollment
 pub struct HardwareMasterKeyProvider {
     vault: HardwareDeviceVault,
-    collector: Box<dyn FingerprintCollector>,
+    collector: Arc<dyn FingerprintCollector>,
     explicit_password: Option<String>,
     cached_password: Arc<RwLock<Option<String>>>,
     console: Arc<dyn LoginConsole>,
@@ -32,7 +32,7 @@ impl HardwareMasterKeyProvider {
     pub fn new(console: Arc<dyn LoginConsole>, explicit_password: Option<String>) -> Self {
         Self {
             vault: HardwareDeviceVault::default(),
-            collector: get_platform_collector(),
+            collector: Arc::from(get_platform_collector()),
             explicit_password,
             cached_password: Arc::new(RwLock::new(None)),
             console,
@@ -47,7 +47,7 @@ impl HardwareMasterKeyProvider {
     }
 
     /// Creates a custom provider with injected dependencies (useful for testing).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_components(
         vault: HardwareDeviceVault,
         collector: Box<dyn FingerprintCollector>,
@@ -56,27 +56,12 @@ impl HardwareMasterKeyProvider {
     ) -> Self {
         Self {
             vault,
-            collector,
+            collector: Arc::from(collector),
             explicit_password,
             cached_password: Arc::new(RwLock::new(None)),
             console,
             validator: None,
         }
-    }
-
-    /// Explicitly saves the master key into the persistent device-bound vault.
-    pub async fn save_device_key(&self, password: &str) -> Result<(), OxideError> {
-        <Self as MasterKeyProvider>::save_device_key(self, password).await
-    }
-
-    /// Explicitly clears the device-bound vault.
-    pub async fn clear_device_key(&self) -> Result<(), OxideError> {
-        <Self as MasterKeyProvider>::clear_device_key(self).await
-    }
-
-    /// Checks if a device vault file exists.
-    pub fn has_device_key(&self) -> bool {
-        <Self as MasterKeyProvider>::has_device_key(self)
     }
 }
 
@@ -90,42 +75,69 @@ impl MasterKeyProvider for HardwareMasterKeyProvider {
 
         // 2. Check explicit CLI parameter
         if let Some(ref explicit) = self.explicit_password {
-            *self.cached_password.write().await = Some(explicit.clone());
-            return Ok(explicit.clone());
+            let trimmed = explicit.trim().to_string();
+            if let Some(ref validator) = self.validator
+                && !validator.validate_key(&trimmed).await?
+            {
+                return Err(AuthError::DecryptionFailed(
+                    "Provided --password failed session decryption validation".into(),
+                )
+                .into());
+            }
+            *self.cached_password.write().await = Some(trimmed.clone());
+            return Ok(trimmed);
         }
 
         // 3. Check environment variable OXIDEGRAM_PASSWORD
         if let Ok(env_pass) = std::env::var("OXIDEGRAM_PASSWORD") {
             let trimmed = env_pass.trim().to_string();
             if !trimmed.is_empty() {
+                if let Some(ref validator) = self.validator
+                    && !validator.validate_key(&trimmed).await?
+                {
+                    return Err(AuthError::DecryptionFailed(
+                        "Master key in OXIDEGRAM_PASSWORD failed validation".into(),
+                    )
+                    .into());
+                }
                 info!("Master key resolved from OXIDEGRAM_PASSWORD environment variable");
                 *self.cached_password.write().await = Some(trimmed.clone());
                 return Ok(trimmed);
             }
         }
 
-        // 4. Check hardware-bound device vault
+        // 4. Check hardware-bound device vault off the Tokio async worker thread
         let mut device_mismatch = false;
-        if self.vault.exists() {
-            match self.collector.collect() {
-                Ok(fp) => match self.vault.try_unlock(&fp) {
-                    Ok(pass) => {
-                        info!("Master key automatically unlocked via hardware-bound vault");
-                        *self.cached_password.write().await = Some(pass.clone());
-                        return Ok(pass);
-                    }
-                    Err(crate::domain::crypto::VaultError::DeviceMismatch) => {
-                        warn!(
-                            "Device mismatch: .device_vault was created on another machine or hardware changed"
-                        );
-                        device_mismatch = true;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "Failed to unlock device vault");
-                    }
-                },
-                Err(err) => {
-                    warn!(error = %err, "Failed to collect hardware fingerprint for vault unlock");
+        let vault_exists = self.vault.exists();
+        if vault_exists {
+            let collector = Arc::clone(&self.collector);
+            let vault = self.vault.clone();
+            let unlock_res = tokio::task::spawn_blocking(move || {
+                let fp = collector.collect().map_err(|e| format!("collect: {e}"))?;
+                vault.try_unlock(&fp).map_err(|e| match e {
+                    crate::domain::crypto::VaultError::DeviceMismatch => "mismatch".to_string(),
+                    other => format!("unlock: {other}"),
+                })
+            })
+            .await;
+
+            match unlock_res {
+                Ok(Ok(pass)) => {
+                    info!("Master key automatically unlocked via hardware-bound vault");
+                    *self.cached_password.write().await = Some(pass.clone());
+                    return Ok(pass);
+                }
+                Ok(Err(msg)) if msg == "mismatch" => {
+                    warn!(
+                        "Device mismatch: .device_vault was created on another machine or hardware changed"
+                    );
+                    device_mismatch = true;
+                }
+                Ok(Err(err)) => {
+                    warn!(error = %err, "Failed to unlock device vault");
+                }
+                Err(join_err) => {
+                    warn!(error = %join_err, "Device vault unlock task failed");
                 }
             }
         }
@@ -207,22 +219,34 @@ impl MasterKeyProvider for HardwareMasterKeyProvider {
     }
 
     async fn save_device_key(&self, password: &str) -> Result<(), OxideError> {
-        let fp = self.collector.collect().map_err(|e| {
-            AuthError::UiError(format!("Failed to collect hardware fingerprint: {e}"))
-        })?;
+        let collector = Arc::clone(&self.collector);
+        let vault = self.vault.clone();
+        let pass_owned = password.to_string();
 
-        self.vault
-            .store(password, &fp)
-            .map_err(|e| AuthError::UiError(format!("Failed to save device vault: {e}")))?;
+        tokio::task::spawn_blocking(move || {
+            let fp = collector.collect().map_err(|e| {
+                AuthError::UiError(format!("Failed to collect hardware fingerprint: {e}"))
+            })?;
+            vault
+                .store(&pass_owned, &fp)
+                .map_err(|e| AuthError::UiError(format!("Failed to save device vault: {e}")))
+        })
+        .await
+        .map_err(|e| AuthError::UiError(format!("Vault task failed: {e}")))??;
 
         *self.cached_password.write().await = Some(password.to_string());
         Ok(())
     }
 
     async fn clear_device_key(&self) -> Result<(), OxideError> {
-        self.vault
-            .clear()
-            .map_err(|e| AuthError::UiError(format!("Failed to clear device vault: {e}")))?;
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || {
+            vault
+                .clear()
+                .map_err(|e| AuthError::UiError(format!("Failed to clear device vault: {e}")))
+        })
+        .await
+        .map_err(|e| AuthError::UiError(format!("Vault clear task failed: {e}")))??;
         *self.cached_password.write().await = None;
         Ok(())
     }

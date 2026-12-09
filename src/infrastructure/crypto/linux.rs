@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use crate::domain::crypto::{FingerprintError, HardwareFingerprint};
+use crate::infrastructure::crypto::fingerprint::parse_proc_cpuinfo;
 use std::fs;
 
 /// Collector extracting hardware identifiers on standard Linux systems.
@@ -25,53 +26,9 @@ impl LinuxFingerprintCollector {
     }
 
     /// Extracts CPU model name and vendor from `/proc/cpuinfo`.
-    /// Also supports ARM-based Linux hosts (e.g. Raspberry Pi, aarch64 servers).
     fn extract_cpu_info() -> Option<String> {
         let content = fs::read_to_string("/proc/cpuinfo").ok()?;
-        let mut model = None;
-        let mut vendor = None;
-        let mut hardware = None;
-        let mut implementer = None;
-        let mut part = None;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("model name") && model.is_none() {
-                model = trimmed
-                    .find(':')
-                    .map(|pos| trimmed[pos + 1..].trim().to_string());
-            } else if trimmed.starts_with("vendor_id") && vendor.is_none() {
-                vendor = trimmed
-                    .find(':')
-                    .map(|pos| trimmed[pos + 1..].trim().to_string());
-            } else if (trimmed.starts_with("Hardware") || trimmed.starts_with("Model"))
-                && hardware.is_none()
-            {
-                hardware = trimmed
-                    .find(':')
-                    .map(|pos| trimmed[pos + 1..].trim().to_string());
-            } else if trimmed.starts_with("CPU implementer") && implementer.is_none() {
-                implementer = trimmed
-                    .find(':')
-                    .map(|pos| trimmed[pos + 1..].trim().to_string());
-            } else if trimmed.starts_with("CPU part") && part.is_none() {
-                part = trimmed
-                    .find(':')
-                    .map(|pos| trimmed[pos + 1..].trim().to_string());
-            }
-        }
-
-        if let (Some(v), Some(m)) = (vendor.as_deref(), model.as_deref()) {
-            Some(format!("{v} {m}"))
-        } else if let Some(m) = model {
-            Some(m)
-        } else if let Some(h) = hardware {
-            Some(h)
-        } else if let (Some(imp), Some(prt)) = (implementer.as_deref(), part.as_deref()) {
-            Some(format!("arm:imp={imp}:part={prt}"))
-        } else {
-            None
-        }
+        parse_proc_cpuinfo(&content, true)
     }
 }
 

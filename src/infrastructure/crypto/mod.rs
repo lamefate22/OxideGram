@@ -96,7 +96,7 @@ pub fn decrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<Vec<u8>, OxideError> 
 }
 
 /// Encrypts a text string and returns a URL-safe Base64 encoded ciphertext string.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn encrypt_string(
     password: &str,
     salt: &[u8; SALT_LEN],
@@ -108,7 +108,7 @@ pub fn encrypt_string(
 }
 
 /// Decrypts a URL-safe Base64 encoded ciphertext string into the original plaintext string.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn decrypt_string(
     password: &str,
     salt: &[u8; SALT_LEN],

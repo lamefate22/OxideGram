@@ -6,16 +6,8 @@ use thiserror::Error;
 /// Error states encountered during hardware fingerprint collection.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum FingerprintError {
-    #[allow(dead_code)]
-    #[error("Failed to query hardware probe '{0}': {1}")]
-    ProbeFailed(String, String),
-
     #[error("Insufficient hardware entropy: collected only {0} valid probes (minimum 2 required)")]
     InsufficientEntropy(usize),
-
-    #[allow(dead_code)]
-    #[error("Platform unsupported or inaccessible for hardware fingerprinting: {0}")]
-    UnsupportedPlatform(String),
 }
 
 /// Normalized, immutable representation of a machine's hardware fingerprint.
@@ -24,6 +16,7 @@ pub enum FingerprintError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareFingerprint {
     canonical_repr: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     probe_count: usize,
 }
 
@@ -59,7 +52,7 @@ impl HardwareFingerprint {
     }
 
     /// Returns the underlying canonical string representation.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.canonical_repr
     }
@@ -70,7 +63,7 @@ impl HardwareFingerprint {
     }
 
     /// Number of verified hardware probes contained in this fingerprint.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn probe_count(&self) -> usize {
         self.probe_count
     }
@@ -105,10 +98,6 @@ pub enum VaultError {
 
     #[error("Encryption failed: {0}")]
     Encryption(String),
-
-    #[allow(dead_code)]
-    #[error("Decryption failed: {0}")]
-    Decryption(String),
 
     #[error("File system I/O error: {0}")]
     Io(#[from] std::io::Error),

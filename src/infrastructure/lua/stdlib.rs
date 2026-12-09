@@ -295,9 +295,9 @@ pub fn register_random_helpers(lua: &Lua, ox_table: &Table) -> Result<(), mlua::
 
     // ox.random_int(min, max) -> random integer
     let random_int_fn = lua.create_function(|_, (min, max): (i64, i64)| {
+        use rand::RngExt;
         let (low, high) = if min <= max { (min, max) } else { (max, min) };
-        let diff = (high - low + 1) as f64;
-        let rand_val = low + (rand::random::<f64>() * diff).floor() as i64;
+        let rand_val = rand::rng().random_range(low..=high);
         Ok(rand_val)
     })?;
     ox_table.set("random_int", random_int_fn)?;

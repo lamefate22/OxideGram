@@ -112,7 +112,7 @@ impl ApiHash {
         Self(hash.into())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -146,24 +146,25 @@ impl PhoneNumber {
         Self(phone.into())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Returns clean numeric string suitable for filenames without `+` or spaces.
+    /// Returns clean numeric string suitable for filenames (ASCII digits only).
     pub fn clean_digits(&self) -> String {
-        self.0.replace('+', "").trim().to_string()
+        self.0.chars().filter(|c| c.is_ascii_digit()).collect()
     }
 
-    /// Returns masked phone number to protect PII in logs (e.g. "+123***89").
+    /// Returns masked phone number to protect PII in logs (e.g. "+123***89") using char boundaries.
     pub fn masked(&self) -> String {
         let trimmed = self.0.trim();
-        if trimmed.len() <= 6 {
+        let char_count = trimmed.chars().count();
+        if char_count <= 6 {
             return "***".to_string();
         }
-        let prefix = &trimmed[..4];
-        let suffix = &trimmed[trimmed.len() - 2..];
+        let prefix: String = trimmed.chars().take(4).collect();
+        let suffix: String = trimmed.chars().skip(char_count - 2).collect();
         format!("{prefix}***{suffix}")
     }
 }
@@ -203,9 +204,17 @@ mod tests {
     #[test]
     fn phone_number_cleans_digits() {
         assert_eq!(
-            PhoneNumber::new(" +1234567890 ").clean_digits(),
+            PhoneNumber::new(" +123-456 (7890) ").clean_digits(),
             "1234567890"
         );
+        assert_eq!(PhoneNumber::new("../../etc/passwd").clean_digits(), "");
+    }
+
+    #[test]
+    fn phone_number_masks_multibyte_utf8_safely() {
+        let utf8 = PhoneNumber::new("+7🎉тест123");
+        assert_eq!(utf8.masked(), "+7🎉т***23");
+        assert_eq!(PhoneNumber::new("абвгд").masked(), "***");
     }
 
     #[test]

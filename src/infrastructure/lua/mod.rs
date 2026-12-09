@@ -1,15 +1,20 @@
 //! Lua runtime and scripting infrastructure for OxideGram.
 
 pub mod api;
+pub mod args;
 pub mod backend;
 pub mod buttons;
+pub mod event_api;
 pub mod filters;
 pub mod flow;
+pub mod hot_reload;
 pub mod runner;
 pub mod simulator;
 pub mod stdlib;
 pub mod stickers;
 pub mod storage;
+pub mod timers;
+pub mod transport;
 
 #[allow(unused_imports)]
 pub use api::RegisteredHandler;

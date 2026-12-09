@@ -63,6 +63,63 @@ pub fn is_termux_environment() -> bool {
     }
 }
 
+/// Parses SoC/CPU hardware identifiers from `/proc/cpuinfo` across x86, legacy ARM, and GKI ARM64 kernels.
+///
+/// When `include_vendor_prefix` is `true`, x86 `vendor_id` and `model name` are combined
+/// (preserving legacy Linux fingerprint parity). On Android/Termux, only `model name` is used.
+pub fn parse_proc_cpuinfo(content: &str, include_vendor_prefix: bool) -> Option<String> {
+    let mut hardware = None;
+    let mut model = None;
+    let mut vendor = None;
+    let mut implementer = None;
+    let mut part = None;
+    let mut architecture = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let after_colon = || {
+            trimmed
+                .find(':')
+                .map(|p| trimmed[p + 1..].trim().to_string())
+        };
+        if trimmed.starts_with("Hardware") && hardware.is_none() {
+            hardware = after_colon();
+        } else if trimmed.starts_with("model name") && model.is_none() {
+            model = after_colon();
+        } else if trimmed.starts_with("vendor_id") && vendor.is_none() {
+            vendor = after_colon();
+        } else if trimmed.starts_with("Model") && model.is_none() {
+            model = after_colon();
+        } else if trimmed.starts_with("CPU implementer") && implementer.is_none() {
+            implementer = after_colon();
+        } else if trimmed.starts_with("CPU part") && part.is_none() {
+            part = after_colon();
+        } else if trimmed.starts_with("CPU architecture") && architecture.is_none() {
+            architecture = after_colon();
+        }
+    }
+
+    if let Some(h) = hardware {
+        return Some(h);
+    }
+    if include_vendor_prefix && let (Some(v), Some(m)) = (vendor.as_deref(), model.as_deref()) {
+        return Some(format!("{v} {m}"));
+    }
+    if let Some(m) = model {
+        return Some(m);
+    }
+    if let Some(v) = vendor
+        && include_vendor_prefix
+    {
+        return Some(v);
+    }
+    if let (Some(imp), Some(prt)) = (implementer, part) {
+        let arch = architecture.unwrap_or_else(|| "8".into());
+        return Some(format!("arm:imp={imp}:part={prt}:arch={arch}"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

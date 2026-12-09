@@ -43,7 +43,7 @@ impl BotButton {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_callback(&self) -> bool {
         matches!(self.kind, ButtonKind::Callback(_))
     }
@@ -79,12 +79,6 @@ pub fn normalize_button_text(s: &str) -> String {
 }
 
 impl MessageMarkup {
-    /// Checks whether the markup has no buttons across all rows.
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.rows.iter().all(|r| r.buttons.is_empty())
-    }
-
     /// Merges buttons from another markup into this markup.
     pub fn merge(&self, other: &MessageMarkup) -> MessageMarkup {
         let mut rows = self.rows.clone();
@@ -144,7 +138,9 @@ impl MessageMarkup {
             for (r_idx, row) in self.rows.iter().enumerate() {
                 for (c_idx, btn) in row.buttons.iter().enumerate() {
                     let norm_btn = normalize_button_text(&btn.text);
-                    if norm_btn.contains(&norm_query) || norm_query.contains(&norm_btn) {
+                    if !norm_btn.is_empty()
+                        && (norm_btn.contains(&norm_query) || norm_query.contains(&norm_btn))
+                    {
                         return Some((r_idx, c_idx, btn));
                     }
                 }
@@ -155,7 +151,7 @@ impl MessageMarkup {
     }
 
     /// Gets a button at 0-indexed row and column coordinates.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn button_at(&self, row: usize, col: usize) -> Option<&BotButton> {
         self.rows.get(row).and_then(|r| r.buttons.get(col))
     }
@@ -206,7 +202,7 @@ pub struct FilterMatchResult {
 
 impl MessageFilter {
     /// Checks whether the message matches the filter rules.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn matches(&self, context: &MessageContext<'_>) -> bool {
         self.match_context(context).is_some()
     }
@@ -246,6 +242,7 @@ impl MessageFilter {
         if let Some(commands) = &self.commands {
             let command = context
                 .text
+                .trim_start()
                 .strip_prefix('/')
                 .and_then(|text| text.split_whitespace().next())
                 .and_then(|text| text.split('@').next());
@@ -260,11 +257,13 @@ impl MessageFilter {
 
         if let Some(pattern) = &self.pattern {
             if let Some(caps) = pattern.captures(context.text) {
-                let mut matches = Vec::new();
+                let mut matches = Vec::with_capacity(caps.len().saturating_sub(1));
                 for i in 1..caps.len() {
-                    if let Some(m) = caps.get(i) {
-                        matches.push(m.as_str().to_string());
-                    }
+                    matches.push(
+                        caps.get(i)
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default(),
+                    );
                 }
                 let mut captures = std::collections::HashMap::new();
                 for name in pattern.capture_names().flatten() {
@@ -405,6 +404,20 @@ mod tests {
         // Callback data match
         let (_, _, cb_btn) = markup.find_button("kiss_wave").unwrap();
         assert_eq!(cb_btn.text, "💋 или 👋");
+
+        // Empty spacer button must not accidentally match a text query
+        let with_empty = MessageMarkup {
+            rows: vec![KeyboardRow {
+                buttons: vec![
+                    BotButton::new("   ", ButtonKind::Text),
+                    BotButton::new("Confirm", ButtonKind::Text),
+                ],
+            }],
+            is_inline: false,
+        };
+        let (_, col, matched) = with_empty.find_button("Confirm").unwrap();
+        assert_eq!(col, 1);
+        assert_eq!(matched.text, "Confirm");
 
         // Non-existent button
         assert!(markup.find_button("Несуществующая").is_none());

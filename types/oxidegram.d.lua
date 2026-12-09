@@ -380,6 +380,7 @@ function LogAPI.debug(message) end
 ---@class FlowContext
 ---@field data table<string, any> Shared state data preserved across transitions.
 ---@field current_step string Name of the currently active step.
+---@field step string Alias for `current_step`.
 local FlowContext = {}
 
 --- Sets a key in this flow's session state.

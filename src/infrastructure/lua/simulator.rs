@@ -11,9 +11,9 @@ use crate::infrastructure::lua::api::{
     RegisteredHandler, TimerHub, create_event_table, register_ox_table,
 };
 use crate::infrastructure::lua::backend::{SimulatorBackend, TelegramBackend};
+use crate::infrastructure::lua::hot_reload::ScriptHotReloader;
 use crate::infrastructure::lua::storage::BotStorage;
 use mlua::{Function, Lua, RegistryKey};
-use notify::{EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -30,7 +30,7 @@ pub struct BotSimulator {
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
     timer_hub: Arc<TimerHub>,
-    _timer_rx: tokio::sync::mpsc::Receiver<Arc<RegistryKey>>,
+    timer_rx: tokio::sync::mpsc::Receiver<Arc<RegistryKey>>,
     console: Arc<dyn BotConsole>,
     storage: BotStorage,
 }
@@ -52,10 +52,7 @@ impl BotSimulator {
         let (timer_tx, timer_rx) = tokio::sync::mpsc::channel(100);
         let timer_hub = Arc::new(TimerHub::new(timer_tx));
         let active_markup = Arc::new(RwLock::new(MessageMarkup::default()));
-        let backend: Arc<dyn TelegramBackend> = Arc::new(SimulatorBackend::new(
-            Arc::clone(&console),
-            Arc::clone(&active_markup),
-        ));
+        let backend: Arc<dyn TelegramBackend> = Arc::new(SimulatorBackend::new());
 
         Ok(Self {
             lua: Lua::new(),
@@ -67,7 +64,7 @@ impl BotSimulator {
             stop_tx,
             stop_rx,
             timer_hub,
-            _timer_rx: timer_rx,
+            timer_rx,
             console,
             storage,
         })
@@ -113,6 +110,14 @@ impl BotSimulator {
         let chat_id = *self.active_chat_id.read().await;
         let markup = self.active_markup.read().await.clone();
 
+        let handlers_snapshot: Vec<RegisteredHandler> = {
+            let handlers = self.handlers.lock().await;
+            if handlers.is_empty() {
+                return Ok(());
+            }
+            handlers.clone()
+        };
+
         let context = MessageContext {
             text,
             chat_id: ChatId::new(chat_id),
@@ -121,8 +126,7 @@ impl BotSimulator {
             chat_type: ChatType::Private,
         };
 
-        let handlers = self.handlers.lock().await;
-        for handler in handlers.iter() {
+        for handler in handlers_snapshot {
             let match_result = if let Some(ref filter) = handler.filter {
                 match filter.match_context(&context) {
                     Some(res) => res,
@@ -150,6 +154,9 @@ impl BotSimulator {
                 && let Err(err) = func.call_async::<()>(event).await
             {
                 println!("  \x1b[31m[HANDLER ERROR]\x1b[0m {err}");
+            }
+            if *self.stop_rx.borrow() {
+                break;
             }
         }
 
@@ -184,111 +191,136 @@ impl BotSimulator {
         );
 
         // Set up file watcher for Hot-Reload
-        let (fs_tx, mut fs_rx) = tokio::sync::mpsc::channel(10);
-        let mut watcher = notify::recommended_watcher(move |res| {
-            let _ = fs_tx.blocking_send(res);
-        })
-        .map_err(|e| ScriptError::Runtime(format!("Watcher error: {e}")))?;
-
-        if let Some(parent) = self.script_path.parent() {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
-        }
+        let mut hot_reloader = ScriptHotReloader::watch(Some(&self.script_path));
 
         let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
         use tokio::io::AsyncBufReadExt;
+        let mut stop_rx = self.stop_rx.clone();
 
-        loop {
-            if *self.stop_rx.borrow() {
-                println!("\n[SIMULATOR] Bot event loop stopped.");
-                break;
-            }
+        let loop_res: Result<(), OxideError> = async {
+            loop {
+                if *stop_rx.borrow() {
+                    println!("\n[SIMULATOR] Bot event loop stopped.");
+                    break;
+                }
 
-            tokio::select! {
-                Some(fs_res) = fs_rx.recv() => {
-                    if let Ok(ev) = fs_res && matches!(ev.kind, EventKind::Modify(_) | EventKind::Create(_)) {
-                        let target_name = self.script_path.file_name();
-                        if ev.paths.iter().any(|p| p.file_name() == target_name) {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            while fs_rx.try_recv().is_ok() {}
-                            println!("\n\x1b[33m[SIMULATOR HOT-RELOAD]\x1b[0m Reloading script...");
-                            self.handlers.lock().await.clear();
-                            self.lua = Lua::new();
-                            if let Err(e) = self.load_script().await {
-                                println!("\x1b[31m[RELOAD ERROR]\x1b[0m {e}");
-                            } else {
-                                println!("\x1b[32m[RELOAD OK]\x1b[0m Script reloaded successfully.");
-                            }
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_ok() && *stop_rx.borrow() {
+                            println!("\n[SIMULATOR] Bot event loop stopped by Lua script.");
+                            break;
                         }
                     }
-                }
-                res = async {
-                    use std::io::Write;
-                    print!("\x1b[1;34m[Mock Chat]\x1b[0m > ");
-                    let _ = std::io::stdout().flush();
-                    let mut line = String::new();
-                    reader.read_line(&mut line).await.map(|_| line)
-                } => {
-                    let line = match res {
-                        Ok(l) => l.trim().to_string(),
-                        Err(_) => break,
-                    };
-
-                    if line.is_empty() {
-                        continue;
+                    Some(timer_key) = self.timer_rx.recv() => {
+                        if let Ok(func) = self.lua.registry_value::<Function>(&timer_key)
+                            && let Err(err) = func.call_async::<()>(()).await
+                        {
+                            println!("  \x1b[31m[TIMER ERROR]\x1b[0m {err}");
+                        }
                     }
-
-                    if line == "/exit" || line == "/quit" {
-                        println!("[SIMULATOR] Exiting simulator.");
-                        break;
-                    } else if line == "/help" {
-                        println!("Commands:");
-                        println!("  /click <text>            Simulate clicking a button");
-                        println!("  /buttons <btn1>, <btn2>  Attach buttons to subsequent incoming messages");
-                        println!("  /chat <id>               Change active chat ID");
-                        println!("  /state                   View persistent ox.storage data");
-                        println!("  /exit, /quit             Exit simulator");
-                        continue;
-                    } else if let Some(rest) = line.strip_prefix("/chat ") {
-                        if let Ok(id) = rest.trim().parse::<i64>() {
-                            *self.active_chat_id.write().await = id;
-                            println!("Active chat ID changed to {id}");
+                    true = hot_reloader.wait_change() => {
+                        println!("\n\x1b[33m[SIMULATOR HOT-RELOAD]\x1b[0m Reloading script...");
+                        self.timer_hub.cancel_all();
+                        while self.timer_rx.try_recv().is_ok() {}
+                        self.handlers.lock().await.clear();
+                        self.lua = Lua::new();
+                        if let Err(e) = self.load_script().await {
+                            println!("\x1b[31m[RELOAD ERROR]\x1b[0m {e}");
                         } else {
-                            println!("Invalid chat ID");
+                            println!("\x1b[32m[RELOAD OK]\x1b[0m Script reloaded successfully.");
                         }
-                        continue;
-                    } else if let Some(rest) = line.strip_prefix("/buttons ") {
-                        let btns: Vec<BotButton> = rest
-                            .split(',')
-                            .map(|b| BotButton::new(b.trim(), ButtonKind::Text))
-                            .collect();
-                        let count = btns.len();
-                        *self.active_markup.write().await = MessageMarkup {
-                            rows: vec![KeyboardRow { buttons: btns }],
-                            is_inline: false,
-                        };
-                        println!("Active buttons set ({count} buttons). Next messages will include them.");
-                        continue;
-                    } else if line == "/state" {
-                        let all = self.storage.get_all().await;
-                        println!("Current ox.storage ({bot_name}):");
-                        for (k, v) in all.iter() {
-                            println!("  {k} = {v}");
-                        }
-                        continue;
-                    } else if let Some(rest) = line.strip_prefix("/click ") {
-                        let btn_text = rest.trim();
-                        println!("Simulating user click: \"{btn_text}\"");
-                        self.simulate_incoming(btn_text).await?;
-                        continue;
                     }
+                    res = async {
+                        use std::io::Write;
+                        print!("\x1b[1;34m[Mock Chat]\x1b[0m > ");
+                        let _ = std::io::stdout().flush();
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await.map(|_| line)
+                    } => {
+                        let line = match res {
+                            Ok(l) => l.trim().to_string(),
+                            Err(_) => break,
+                        };
 
-                    // Regular simulated message
-                    self.simulate_incoming(&line).await?;
+                        if line.is_empty() {
+                            continue;
+                        }
+
+                        if line == "/exit" || line == "/quit" {
+                            println!("[SIMULATOR] Exiting simulator.");
+                            break;
+                        } else if line == "/help" {
+                            println!("Commands:");
+                            println!("  /click <text>            Simulate clicking a button");
+                            println!("  /buttons <btn1>, <btn2>  Attach buttons to subsequent incoming messages");
+                            println!("  /chat <id>               Change active chat ID");
+                            println!("  /state                   View persistent ox.storage data");
+                            println!("  /exit, /quit             Exit simulator");
+                            continue;
+                        } else if let Some(rest) = line.strip_prefix("/chat ") {
+                            if let Ok(id) = rest.trim().parse::<i64>() {
+                                *self.active_chat_id.write().await = id;
+                                println!("Active chat ID changed to {id}");
+                            } else {
+                                println!("Invalid chat ID");
+                            }
+                            continue;
+                        } else if let Some(rest) = line.strip_prefix("/buttons ") {
+                            let btns: Vec<BotButton> = rest
+                                .split(',')
+                                .map(|b| BotButton::new(b.trim(), ButtonKind::Text))
+                                .collect();
+                            let count = btns.len();
+                            *self.active_markup.write().await = MessageMarkup {
+                                rows: vec![KeyboardRow { buttons: btns }],
+                                is_inline: false,
+                            };
+                            println!("Active buttons set ({count} buttons). Next messages will include them.");
+                            continue;
+                        } else if line == "/state" {
+                            let all = self.storage.get_all().await;
+                            println!("Current ox.storage ({bot_name}):");
+                            for (k, v) in all.iter() {
+                                println!("  {k} = {v}");
+                            }
+                            continue;
+                        } else if let Some(rest) = line.strip_prefix("/click ") {
+                            let btn_query = rest.trim();
+                            let chat_id = *self.active_chat_id.read().await;
+                            let matched = self.active_markup.read().await.find_button(btn_query).map(|(_, _, b)| b.clone());
+                            match matched {
+                                Some(btn) => match btn.kind {
+                                    ButtonKind::Callback(data) => {
+                                        let ans = self.backend.click_button(chat_id, 0, &data, Some(&btn.text), None).await?;
+                                        println!("Callback response: {:?}", ans.message);
+                                    }
+                                    ButtonKind::Url(url) => {
+                                        println!("URL button opened: {url}");
+                                    }
+                                    _ => {
+                                        println!("Simulating user click: \"{}\"", btn.text);
+                                        self.simulate_incoming(&btn.text).await?;
+                                    }
+                                },
+                                None => {
+                                    println!("Simulating user click: \"{btn_query}\"");
+                                    self.simulate_incoming(btn_query).await?;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Regular simulated message
+                        self.simulate_incoming(&line).await?;
+                    }
                 }
             }
-        }
+            Ok(())
+        }.await;
 
-        Ok(())
+        self.timer_hub.cancel_all();
+        loop_res
     }
 }
 
@@ -529,6 +561,37 @@ mod tests {
         let mut sim = BotSimulator::new(&script_path, console).await.unwrap();
         sim.load_script().await.unwrap();
         sim.simulate_incoming("test").await.unwrap();
+        let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn test_simulator_voice_forward_typing_and_timers() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join("test_sim_phase2.lua");
+        let script = r#"
+            ox.on_message(function(event)
+                ox.send_voice(12345, "audio/test.ogg", 0.01)
+                ox.forward_message(12345, 999, 77, 0.01)
+                ox.forward_message { to_chat_id = 12345, from_chat_id = 999, message_id = 77, delay = 0.01 }
+                ox.send_typing(12345, "record_video")
+            end)
+        "#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let console = Arc::new(MockConsole);
+        let mut sim = BotSimulator::new(&script_path, console).await.unwrap();
+        sim.load_script().await.unwrap();
+        sim.simulate_incoming("hello").await.unwrap();
+
+        // Schedule a timeout and verify timer_rx receives the callback key
+        sim.lua
+            .load(r#"ox.set_timeout(0.02, function() ox.stop() end)"#)
+            .exec()
+            .unwrap();
+        let fired =
+            tokio::time::timeout(std::time::Duration::from_millis(500), sim.timer_rx.recv()).await;
+        assert!(fired.is_ok() && fired.unwrap().is_some());
+        sim.timer_hub.cancel_all();
         let _ = std::fs::remove_file(&script_path);
     }
 }

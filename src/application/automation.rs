@@ -6,6 +6,9 @@ use async_trait::async_trait;
 /// Abstract interface for an initialized bot runner instance capable of executing its event loop.
 #[async_trait]
 pub trait BotRunnerInstance: Send + 'static {
+    /// Returns a watch sender that can externally trigger a graceful shutdown of this runner.
+    fn stop_sender(&self) -> tokio::sync::watch::Sender<bool>;
+
     /// Executes the bot's event loop until completion or shutdown.
     async fn run_event_loop(&mut self) -> Result<(), OxideError>;
 }

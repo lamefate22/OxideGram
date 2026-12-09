@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
+const VAULT_V2_MARKER: &str = "aes256gcm-v2";
 
 /// File-based vault encrypting and storing master credentials bound to physical hardware.
 #[derive(Debug, Clone)]
@@ -87,30 +88,45 @@ impl HardwareDeviceVault {
             .encrypt(&nonce, password.as_bytes())
             .map_err(|e| VaultError::Encryption(e.to_string()))?;
 
-        // 4. Compute verification tag (first 8 bytes of key in hex)
-        let verification_tag = hex::encode(&key[..8]);
-
+        // 4. Store format marker instead of raw key prefix bytes (AES-GCM provides full 128-bit auth tag)
         let payload = VaultPayload {
             salt: URL_SAFE_NO_PAD.encode(salt),
             nonce: URL_SAFE_NO_PAD.encode(nonce_bytes),
             ciphertext: URL_SAFE_NO_PAD.encode(ciphertext),
-            verification_tag,
+            verification_tag: VAULT_V2_MARKER.to_string(),
         };
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| VaultError::Corrupted(e.to_string()))?;
 
-        fs::write(&self.path, json)?;
+        // 5. Write atomically via temp file with owner-only permissions on Unix before writing secrets
+        let tmp_path = self
+            .path
+            .with_extension(format!("tmp.{}", rand::random::<u64>()));
 
-        // 5. Enforce restrictive permissions on Unix/Termux (chmod 0600: read/write strictly by owner)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&self.path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o600);
-                let _ = fs::set_permissions(&self.path, perms);
+        let write_result: Result<(), std::io::Error> = (|| {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?;
+                file.write_all(json.as_bytes())?;
             }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp_path, json.as_bytes())?;
+            }
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
         }
 
         Ok(())
@@ -155,13 +171,15 @@ impl HardwareDeviceVault {
         // Derive key from candidate hardware fingerprint
         let key = Self::derive_vault_key(fingerprint, &salt)?;
 
-        // Check verification tag first for quick mismatch detection
-        let expected_tag = hex::encode(&key[..8]);
-        if expected_tag != payload.verification_tag {
-            return Err(VaultError::DeviceMismatch);
+        // Support legacy vaults with hex tag fast-check while avoiding raw key prefix leakage in v2
+        if payload.verification_tag != VAULT_V2_MARKER && payload.verification_tag.len() == 16 {
+            let expected_legacy_tag = hex::encode(&key[..8]);
+            if expected_legacy_tag != payload.verification_tag {
+                return Err(VaultError::DeviceMismatch);
+            }
         }
 
-        // Authenticated AES-256-GCM decryption
+        // Authenticated AES-256-GCM decryption (provides 128-bit cryptographic tag check)
         let cipher = Aes256Gcm::new((&key).into());
         let nonce = Nonce::from(nonce_arr);
         let decrypted_bytes = cipher
@@ -219,6 +237,38 @@ mod tests {
 
         let unlocked = vault.try_unlock(&fp).unwrap();
         assert_eq!(unlocked, password);
+
+        let content = fs::read_to_string(&temp.0).unwrap();
+        let parsed: VaultPayload = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed.verification_tag, VAULT_V2_MARKER);
+    }
+
+    #[test]
+    fn test_vault_unlocks_legacy_verification_tag_format() {
+        let temp = TempVaultGuard::new();
+        let vault = HardwareDeviceVault::new(&temp.0);
+        let fp = HardwareFingerprint::from_probes(vec![
+            ("probe1", "val1".to_string()),
+            ("probe2", "val2".to_string()),
+        ])
+        .unwrap();
+
+        let salt = [7u8; SALT_LEN];
+        let nonce_bytes = [9u8; NONCE_LEN];
+        let key = HardwareDeviceVault::derive_vault_key(&fp, &salt).unwrap();
+        let cipher = Aes256Gcm::new((&key).into());
+        let nonce = Nonce::from(nonce_bytes);
+        let ct = cipher.encrypt(&nonce, b"legacy_pass".as_slice()).unwrap();
+
+        let legacy_payload = VaultPayload {
+            salt: URL_SAFE_NO_PAD.encode(salt),
+            nonce: URL_SAFE_NO_PAD.encode(nonce_bytes),
+            ciphertext: URL_SAFE_NO_PAD.encode(ct),
+            verification_tag: hex::encode(&key[..8]),
+        };
+        fs::write(&temp.0, serde_json::to_string(&legacy_payload).unwrap()).unwrap();
+
+        assert_eq!(vault.try_unlock(&fp).unwrap(), "legacy_pass");
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Bot script loader scanning `data/bots/` directory for executable `.lua` scripts.
 
+use crate::application::bot_execution::ScriptCatalog;
 use crate::domain::automation::BotScript;
 use crate::errors::{OxideError, ScriptError};
 use crate::infrastructure::IO_TIMEOUT;
+use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::info;
@@ -28,7 +30,7 @@ impl FileSystemScriptCatalog {
 
     /// Ensures that the bot scripts directory exists on disk.
     pub async fn ensure_bots_dir_exists(&self) -> Result<(), OxideError> {
-        if !self.bots_dir.exists() {
+        if !tokio::fs::try_exists(&self.bots_dir).await.unwrap_or(false) {
             tokio::time::timeout(IO_TIMEOUT, fs::create_dir_all(&self.bots_dir))
                 .await
                 .map_err(|_| ScriptError::ScriptIo {
@@ -111,7 +113,7 @@ impl FileSystemScriptCatalog {
         };
         let target_path = self.bots_dir.join(&file_name);
 
-        if target_path.exists() {
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
             return Err(ScriptError::Runtime(format!(
                 "Bot script already exists: {}",
                 target_path.display()
@@ -142,6 +144,25 @@ impl FileSystemScriptCatalog {
 
         info!(path = %target_path.display(), template_kind, "Created bot script template");
         Ok(target_path)
+    }
+}
+
+#[async_trait]
+impl ScriptCatalog for FileSystemScriptCatalog {
+    fn bots_dir(&self) -> &Path {
+        &self.bots_dir
+    }
+
+    async fn search_bots(&self) -> Result<Vec<BotScript>, OxideError> {
+        FileSystemScriptCatalog::search_bots(self).await
+    }
+
+    async fn create_bot_template(
+        &self,
+        name: &str,
+        template_kind: &str,
+    ) -> Result<PathBuf, OxideError> {
+        FileSystemScriptCatalog::create_bot_template(self, name, template_kind).await
     }
 }
 

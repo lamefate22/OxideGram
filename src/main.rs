@@ -8,10 +8,15 @@ mod errors;
 mod infrastructure;
 mod presentation;
 
+use application::bot_execution::AppPorts;
 use clap::Parser;
 use errors::{OxideError, format_error_chain};
 use infrastructure::crypto::HardwareMasterKeyProvider;
 use infrastructure::logging::{LogVerbosity, initialize_logger};
+use infrastructure::runtime_adapter::{
+    LuaSimulatorGateway, LuaSyntaxValidator, OxideRuntimeGateway,
+};
+use infrastructure::script_catalog::FileSystemScriptCatalog;
 use infrastructure::session_repository::OxideConfig;
 use presentation::cli::{Cli, Commands};
 use presentation::console::OxideConsole;
@@ -76,34 +81,38 @@ async fn run(cli: Cli) -> Result<(), OxideError> {
     config.load().await?;
 
     let validator = Arc::new(config.validator());
-    let key_provider = Arc::new(
-        HardwareMasterKeyProvider::new(console.clone(), cli.password.clone())
-            .with_validator(validator),
-    );
+    let key_provider = HardwareMasterKeyProvider::new(console.clone(), cli.password.clone())
+        .with_validator(validator);
+    let gateway = OxideRuntimeGateway::new(console.clone());
+    let catalog = FileSystemScriptCatalog::default();
+    let syntax = LuaSyntaxValidator;
+    let simulator = LuaSimulatorGateway::new(console.clone());
+
+    let mut ports = AppPorts {
+        sessions: &mut config,
+        key_provider: &key_provider,
+        gateway: &gateway,
+        catalog: &catalog,
+        syntax: &syntax,
+        simulator: &simulator,
+    };
 
     match cli.command {
         Some(Commands::Run { bot, session }) => {
-            run_direct_bot(
-                &console,
-                &mut config,
-                key_provider.as_ref(),
-                &bot,
-                session.as_deref(),
-            )
-            .await
+            run_direct_bot(&console, &mut ports, &bot, session.as_deref()).await
         }
         Some(Commands::Sim { bot }) => {
             let script_path = bot.as_deref().and_then(|p| p.to_str());
-            run_simulator(console, script_path).await
+            run_simulator(&console, &ports, script_path).await
         }
-        Some(Commands::Check { bot }) => run_check(console.as_ref(), &config, bot.as_deref()).await,
-        Some(Commands::Cluster { bots }) => {
-            run_multi_cluster(console, &mut config, key_provider.as_ref(), bots).await
-        }
+        Some(Commands::Check { bot }) => run_check(&console, &ports, bot.as_deref()).await,
+        Some(Commands::Cluster { bots }) => run_multi_cluster(&console, &mut ports, bots).await,
         Some(Commands::Session { action }) => {
-            run_session_command(console.as_ref(), &mut config, key_provider.as_ref(), action).await
+            run_session_command(&console, &mut ports, action).await
         }
-        Some(Commands::Template { action }) => run_template_command(console.as_ref(), action).await,
-        None => run_interactive_menu(console, &mut config, key_provider.as_ref()).await,
+        Some(Commands::Template { action }) => {
+            run_template_command(&console, &catalog, action).await
+        }
+        None => run_interactive_menu(&console, &mut ports).await,
     }
 }

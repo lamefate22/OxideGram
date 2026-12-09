@@ -5,7 +5,7 @@
 use crate::application::authentication::LoginConsole;
 use crate::application::automation::BotConsole;
 use inquire::{
-    Autocomplete, Confirm, CustomType, CustomUserError, Password, Select, Text,
+    Autocomplete, Confirm, CustomType, CustomUserError, MultiSelect, Password, Select, Text,
     ui::{Attributes, Color, ErrorMessageRenderConfig, RenderConfig, StyleSheet, Styled},
 };
 
@@ -325,8 +325,31 @@ impl BotConsole for OxideConsole {
         }
 
         select
+            .with_page_size(10)
             .prompt()
             .map_err(|e| format!("Failed to make selection: {e}"))
+    }
+
+    fn ask_multi_select(
+        &self,
+        prompt: &str,
+        choices: Vec<String>,
+        defaults: Vec<usize>,
+    ) -> Result<Vec<String>, String> {
+        if choices.is_empty() {
+            return Err("No choices available for multi-select.".to_string());
+        }
+
+        let mut select = MultiSelect::new(prompt, choices)
+            .with_page_size(10)
+            .with_render_config(render_config());
+        if !defaults.is_empty() {
+            select = select.with_default(&defaults);
+        }
+
+        select
+            .prompt()
+            .map_err(|e| format!("Failed to make multi-selection: {e}"))
     }
 
     fn ask_confirm(&self, prompt: &str, default: Option<bool>) -> Result<bool, String> {

@@ -5,23 +5,24 @@ use crate::domain::automation::MessageFilter;
 use crate::errors::ScriptError;
 use crate::infrastructure::lua::backend::TelegramBackend;
 use crate::infrastructure::lua::filters::parse_message_filter;
+use crate::infrastructure::lua::setup::register_prompt_and_setup_api;
+use crate::infrastructure::lua::storage::register_storage_api;
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
 
 // Focused submodule re-exports preserving compatibility for callers and tests.
+pub use crate::infrastructure::lua::args::{extract_log_msg, parse_media_send_args};
 #[cfg(test)]
-pub use crate::infrastructure::lua::args::parse_message_options;
 pub use crate::infrastructure::lua::args::{
-    extract_log_msg, parse_confirm_args, parse_media_send_args, parse_select_args,
-    parse_select_options,
+    parse_confirm_args, parse_message_options, parse_select_args,
 };
 pub use crate::infrastructure::lua::event_api::create_event_table;
 pub use crate::infrastructure::lua::timers::{TimerHub, create_stop_function};
 pub use crate::infrastructure::lua::transport::resolve_peer_ref;
 
 use crate::infrastructure::lua::args::{
-    parse_click_button_args, parse_delete_message_args, parse_edit_message_args, parse_file_args,
+    parse_click_button_args, parse_delete_message_args, parse_edit_message_args,
     parse_forward_args, parse_pin_args, parse_react_args, parse_send_message_args,
 };
 
@@ -49,14 +50,12 @@ pub fn register_ox_table(
         .map_err(ScriptError::LuaError)?;
     crate::infrastructure::lua::stdlib::register_random_helpers(lua, &ox_table)
         .map_err(ScriptError::LuaError)?;
-    crate::infrastructure::lua::storage::register_storage_api(lua, &ox_table, storage)
-        .map_err(ScriptError::LuaError)?;
+    register_storage_api(lua, &ox_table, storage.clone()).map_err(ScriptError::LuaError)?;
+    register_prompt_and_setup_api(lua, &ox_table, Arc::clone(&console), storage)?;
 
     register_messaging_api(lua, &ox_table, &backend)?;
     register_media_and_sticker_api(lua, &ox_table, &backend)?;
-    register_runtime_and_console_api(
-        lua, &ox_table, &backend, handlers, console, stop_tx, timer_hub,
-    )?;
+    register_runtime_and_console_api(lua, &ox_table, &backend, handlers, stop_tx, timer_hub)?;
 
     crate::infrastructure::lua::flow::register_flow_api(lua, &ox_table)
         .map_err(ScriptError::LuaError)?;
@@ -331,7 +330,6 @@ fn register_runtime_and_console_api(
     ox_table: &Table,
     backend: &Arc<dyn TelegramBackend>,
     handlers: Arc<Mutex<Vec<RegisteredHandler>>>,
-    console: Arc<dyn BotConsole>,
     stop_tx: watch::Sender<bool>,
     timer_hub: Arc<TimerHub>,
 ) -> Result<(), ScriptError> {
@@ -444,93 +442,6 @@ fn register_runtime_and_console_api(
     }
     ox_table
         .set("log", log_table)
-        .map_err(ScriptError::LuaError)?;
-
-    // Console interaction helpers
-    let c = Arc::clone(&console);
-    let select_fn = lua
-        .create_function(
-            move |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                let (prompt, options_val, default) = parse_select_args(arg1, arg2, arg3)?;
-                let (labels, values) = parse_select_options(&options_val)?;
-                let default_label = default.as_ref().and_then(|def| {
-                    values
-                        .iter()
-                        .position(|v| v.eq_ignore_ascii_case(def))
-                        .or_else(|| labels.iter().position(|l| l.eq_ignore_ascii_case(def)))
-                        .map(|idx| labels[idx].clone())
-                });
-                let selected_label = c
-                    .ask_select(&prompt, labels.clone(), default_label.as_deref())
-                    .map_err(mlua::Error::RuntimeError)?;
-                let idx = labels
-                    .iter()
-                    .position(|l| l == &selected_label)
-                    .unwrap_or(0);
-                Ok(values[idx].clone())
-            },
-        )
-        .map_err(ScriptError::LuaError)?;
-    ox_table
-        .set("select", select_fn)
-        .map_err(ScriptError::LuaError)?;
-
-    let c = Arc::clone(&console);
-    let confirm_fn = lua
-        .create_function(move |_, (arg1, arg2): (Value, Option<bool>)| {
-            let (prompt, default) = parse_confirm_args(arg1, arg2)?;
-            c.ask_confirm(&prompt, default)
-                .map_err(mlua::Error::RuntimeError)
-        })
-        .map_err(ScriptError::LuaError)?;
-    ox_table
-        .set("confirm", confirm_fn)
-        .map_err(ScriptError::LuaError)?;
-
-    let c = Arc::clone(&console);
-    let input_fn = lua
-        .create_function(move |lua_ctx, (arg1, second_arg): (Value, Option<Value>)| {
-            let (prompt, opt_arg) = match arg1 {
-                Value::Table(ref t) if t.contains_key("prompt")? => {
-                    let p: String = t.get("prompt")?;
-                    let def: Option<String> = t.get("default")?;
-                    let def_val = match def {
-                        Some(s) => Some(Value::String(lua_ctx.create_string(&s)?)),
-                        None => None,
-                    };
-                    (p, def_val)
-                }
-                Value::String(s) => (s.to_str()?.to_string(), second_arg),
-                _ => {
-                    return Err(mlua::Error::RuntimeError(
-                        "input requires prompt string or table with 'prompt'".into(),
-                    ));
-                }
-            };
-            let default_str = match opt_arg {
-                Some(Value::String(s)) => Some(s.to_str()?.to_string()),
-                Some(Value::Integer(i)) => Some(i.to_string()),
-                Some(Value::Number(n)) => Some(n.to_string()),
-                _ => None,
-            };
-            c.ask_input(&prompt, default_str.as_deref())
-                .map_err(mlua::Error::RuntimeError)
-        })
-        .map_err(ScriptError::LuaError)?;
-    ox_table
-        .set("input", input_fn)
-        .map_err(ScriptError::LuaError)?;
-
-    let c = Arc::clone(&console);
-    let file_fn = lua
-        .create_function(move |_, (arg1, arg2): (Value, Option<Value>)| {
-            let (prompt, default, must_exist, extensions) = parse_file_args(arg1, arg2)?;
-            c.ask_file(&prompt, default.as_deref(), must_exist, extensions)
-                .map_err(mlua::Error::RuntimeError)
-        })
-        .map_err(ScriptError::LuaError)?;
-    ox_table
-        .set("file", file_fn)
         .map_err(ScriptError::LuaError)?;
 
     let stop_fn = create_stop_function(lua, stop_tx).map_err(ScriptError::LuaError)?;

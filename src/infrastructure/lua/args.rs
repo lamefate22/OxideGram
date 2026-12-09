@@ -1,6 +1,7 @@
 //! Unified, DRY parsers for positional and named-table Lua arguments.
 
 use mlua::{Table, Value};
+use rand::RngExt;
 
 /// Options parsed from an optional Lua delay/table argument.
 pub struct MessageOptions {
@@ -55,24 +56,94 @@ pub fn table_message_id(t: &Table, fn_name: &str) -> Result<i32, mlua::Error> {
         .map_err(|_| mlua::Error::RuntimeError(format!("{fn_name} table requires 'message_id'")))
 }
 
-/// Converts an optional Lua number/integer to `f64`.
-pub fn value_to_f64(val: Option<Value>) -> Option<f64> {
+/// Converts an optional Lua number, integer, or `[min, max]` / `{ min, max }` table to `Option<f64>`.
+pub fn parse_delay_val(val: &Value) -> Result<Option<f64>, mlua::Error> {
     match val {
-        Some(Value::Number(n)) => Some(n),
-        Some(Value::Integer(i)) => Some(i as f64),
-        _ => None,
+        Value::Nil => Ok(None),
+        Value::Number(n) => Ok(Some(*n)),
+        Value::Integer(i) => Ok(Some(*i as f64)),
+        Value::Table(t) => {
+            let (min_v, max_v) = if let (Ok(a), Ok(b)) = (t.get::<f64>(1), t.get::<f64>(2)) {
+                (a, b)
+            } else if let (Ok(a), Ok(b)) = (t.get::<f64>("min"), t.get::<f64>("max")) {
+                (a, b)
+            } else {
+                return Err(mlua::Error::RuntimeError(
+                    "delay range table must contain {min, max} or {min = ..., max = ...}".into(),
+                ));
+            };
+            let (low, high) = if min_v <= max_v {
+                (min_v, max_v)
+            } else {
+                (max_v, min_v)
+            };
+            if (high - low).abs() < f64::EPSILON {
+                Ok(Some(low))
+            } else {
+                Ok(Some(rand::rng().random_range(low..=high)))
+            }
+        }
+        _ => Err(mlua::Error::RuntimeError(
+            "delay must be a number or {min, max} range table".into(),
+        )),
     }
 }
 
-/// Parses optional delay from either a table (`{ delay = ... }`) or a numeric value.
+/// Reads and evaluates an optional `delay` field from a Lua options table.
+pub fn table_delay(t: &Table) -> Result<Option<f64>, mlua::Error> {
+    if !t.contains_key("delay")? {
+        return Ok(None);
+    }
+    let val: Value = t.get("delay")?;
+    parse_delay_val(&val)
+}
+
+/// Converts an optional Lua number/integer/range value to `Option<f64>`.
+pub fn value_to_f64(val: Option<Value>) -> Result<Option<f64>, mlua::Error> {
+    match val {
+        Some(v) => parse_delay_val(&v),
+        None => Ok(None),
+    }
+}
+
+/// Extracts text from a string, number, or picks a random entry from a string array (`{ "Hi", "Hey" }`).
+pub fn pick_text_val(val: &Value, context: &str) -> Result<String, mlua::Error> {
+    match val {
+        Value::Table(t) => {
+            let len = t.raw_len();
+            if len == 0 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{context} (text variant list cannot be empty)"
+                )));
+            }
+            let idx = if len == 1 {
+                1
+            } else {
+                rand::rng().random_range(1..=len)
+            };
+            let chosen: Value = t.raw_get(idx)?;
+            extract_text_val(Some(&chosen), context)
+        }
+        other => extract_text_val(Some(other), context),
+    }
+}
+
+/// Parses optional delay from either a table (`{ delay = ... }` or `{ min, max }`) or a numeric value.
 pub fn extract_optional_delay(val: Option<Value>) -> Result<Option<f64>, mlua::Error> {
     match val {
-        Some(Value::Table(ref t)) => t.get::<Option<f64>>("delay"),
-        other => Ok(value_to_f64(other)),
+        Some(Value::Table(ref t)) => {
+            if t.contains_key("delay")? {
+                table_delay(t)
+            } else {
+                parse_delay_val(&Value::Table(t.clone()))
+            }
+        }
+        Some(other) => parse_delay_val(&other),
+        None => Ok(None),
     }
 }
 
-/// Parses message options from either a number (delay) or a table (`{ delay = 1.0, parse_mode = "markdown" }`).
+/// Parses message options from either a number/range delay or a table (`{ delay = ..., parse_mode = "markdown" }`).
 pub fn parse_message_options(val: Option<Value>) -> Result<MessageOptions, mlua::Error> {
     match val {
         Some(Value::Number(n)) => Ok(MessageOptions {
@@ -83,10 +154,23 @@ pub fn parse_message_options(val: Option<Value>) -> Result<MessageOptions, mlua:
             delay: Some(i as f64),
             parse_mode: None,
         }),
-        Some(Value::Table(t)) => Ok(MessageOptions {
-            delay: t.get("delay")?,
-            parse_mode: t.get("parse_mode")?,
-        }),
+        Some(Value::Table(t)) => {
+            let is_pure_range = !t.contains_key("delay")?
+                && !t.contains_key("parse_mode")?
+                && ((t.get::<f64>(1).is_ok() && t.get::<f64>(2).is_ok())
+                    || (t.get::<f64>("min").is_ok() && t.get::<f64>("max").is_ok()));
+            if is_pure_range {
+                Ok(MessageOptions {
+                    delay: parse_delay_val(&Value::Table(t))?,
+                    parse_mode: None,
+                })
+            } else {
+                Ok(MessageOptions {
+                    delay: table_delay(&t)?,
+                    parse_mode: t.get("parse_mode")?,
+                })
+            }
+        }
         _ => Ok(MessageOptions {
             delay: None,
             parse_mode: None,
@@ -102,11 +186,9 @@ pub fn parse_event_text_and_options(
 ) -> Result<(String, MessageOptions), mlua::Error> {
     if let Value::Table(ref t) = arg1 {
         if t.contains_key("text")? || t.contains_key("message")? {
-            let text: String = t
-                .get("text")
-                .or_else(|_| t.get("message"))
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            let delay: Option<f64> = t.get("delay")?;
+            let raw_text: Value = t.get("text").or_else(|_| t.get("message"))?;
+            let text = pick_text_val(&raw_text, &format!("{fn_name} named table requires 'text'"))?;
+            let delay = table_delay(t)?;
             let parse_mode: Option<String> = t.get("parse_mode")?;
             return Ok((text, MessageOptions { delay, parse_mode }));
         }
@@ -114,9 +196,9 @@ pub fn parse_event_text_and_options(
             "{fn_name} named table requires 'text'"
         )));
     }
-    let text = extract_text_val(
-        Some(&arg1),
-        &format!("{fn_name} expects text string or table"),
+    let text = pick_text_val(
+        &arg1,
+        &format!("{fn_name} expects text string, variant array, or table"),
     )?;
     let opts = parse_message_options(opt_val)?;
     Ok((text, opts))
@@ -132,11 +214,9 @@ pub fn parse_send_message_args(
         && (tbl.contains_key("text")? || tbl.contains_key("message")?)
     {
         let chat_id = table_chat_id(tbl, true, "send_message")?;
-        let text: String = tbl
-            .get("text")
-            .or_else(|_| tbl.get("message"))
-            .map_err(|_| mlua::Error::RuntimeError("send_message table requires 'text'".into()))?;
-        let delay: Option<f64> = tbl.get("delay")?;
+        let raw_text: Value = tbl.get("text").or_else(|_| tbl.get("message"))?;
+        let text = pick_text_val(&raw_text, "send_message table requires 'text'")?;
+        let delay = table_delay(tbl)?;
         let parse_mode: Option<String> = tbl.get("parse_mode")?;
         return Ok((chat_id, text, MessageOptions { delay, parse_mode }));
     }
@@ -145,10 +225,17 @@ pub fn parse_send_message_args(
         &arg1,
         "send_message expects chat_id (number) or table with named parameters",
     )?;
-    let text = extract_text_val(
-        arg2.as_ref(),
-        "send_message expects text (string) as second parameter",
-    )?;
+    let text = match arg2 {
+        Some(ref v) => pick_text_val(
+            v,
+            "send_message expects text (string or variant list) as second parameter",
+        )?,
+        None => {
+            return Err(mlua::Error::RuntimeError(
+                "send_message expects text (string or variant list) as second parameter".into(),
+            ));
+        }
+    };
     let opts = parse_message_options(arg3)?;
     Ok((chat_id, text, opts))
 }
@@ -165,11 +252,9 @@ pub fn parse_edit_message_args(
     {
         let chat_id = table_chat_id(t, false, "edit_message")?;
         let message_id = table_message_id(t, "edit_message")?;
-        let text: String = t
-            .get("text")
-            .or_else(|_| t.get("message"))
-            .map_err(|_| mlua::Error::RuntimeError("edit_message table requires 'text'".into()))?;
-        let delay: Option<f64> = t.get("delay")?;
+        let raw_text: Value = t.get("text").or_else(|_| t.get("message"))?;
+        let text = pick_text_val(&raw_text, "edit_message table requires 'text'")?;
+        let delay = table_delay(t)?;
         let parse_mode: Option<String> = t.get("parse_mode")?;
         return Ok((
             chat_id,
@@ -184,10 +269,14 @@ pub fn parse_edit_message_args(
         arg2.as_ref(),
         "edit_message expects message_id (number) as second parameter",
     )?;
-    let text = extract_text_val(
-        arg3.as_ref(),
-        "edit_message expects new text as third parameter",
-    )?;
+    let text = match arg3 {
+        Some(ref v) => pick_text_val(v, "edit_message expects new text as third parameter")?,
+        None => {
+            return Err(mlua::Error::RuntimeError(
+                "edit_message expects new text as third parameter".into(),
+            ));
+        }
+    };
     let opts = parse_message_options(arg4)?;
     Ok((chat_id, message_id, text, opts))
 }
@@ -202,7 +291,7 @@ pub fn parse_delete_message_args(
         && (t.contains_key("chat_id")? || t.contains_key("chat")?)
     {
         let chat_id = table_chat_id(t, false, "delete_message")?;
-        let delay: Option<f64> = t.get("delay")?;
+        let delay = table_delay(t)?;
         let ids = if let Ok(id) = t.get::<i32>("message_id") {
             vec![id]
         } else if let Ok(id) = t.get::<i32>("id") {
@@ -230,7 +319,7 @@ pub fn parse_delete_message_args(
             ));
         }
     };
-    let delay = value_to_f64(arg3);
+    let delay = value_to_f64(arg3)?;
     Ok((chat_id, ids, delay))
 }
 
@@ -254,7 +343,7 @@ pub fn parse_react_args(
                     "send_reaction table requires 'reaction' or 'emoji'".into(),
                 )
             })?;
-        let delay: Option<f64> = t.get("delay")?;
+        let delay = table_delay(t)?;
         return Ok((chat_id, message_id, reaction, delay));
     }
 
@@ -271,7 +360,7 @@ pub fn parse_react_args(
             ));
         }
     };
-    let delay = value_to_f64(arg4);
+    let delay = value_to_f64(arg4)?;
     Ok((chat_id, message_id, emoji, delay))
 }
 
@@ -286,7 +375,7 @@ pub fn parse_pin_args(
     {
         let chat_id = table_chat_id(t, false, "pin_message")?;
         let message_id = table_message_id(t, "pin_message")?;
-        let delay: Option<f64> = t.get("delay")?;
+        let delay = table_delay(t)?;
         return Ok((chat_id, message_id, delay));
     }
 
@@ -295,7 +384,7 @@ pub fn parse_pin_args(
         arg2.as_ref(),
         "pin_message expects message_id as second parameter",
     )?;
-    let delay = value_to_f64(arg3);
+    let delay = value_to_f64(arg3)?;
     Ok((chat_id, message_id, delay))
 }
 
@@ -326,7 +415,7 @@ pub fn parse_forward_args(
                 )
             })?;
         let message_id = table_message_id(t, "forward_message")?;
-        let delay: Option<f64> = t.get("delay")?;
+        let delay = table_delay(t)?;
         return Ok((to_chat, from_chat, message_id, delay));
     }
 
@@ -375,7 +464,7 @@ pub fn parse_media_send_args(
                 mlua::Error::RuntimeError(format!("{fn_name} table argument requires 'path'"))
             })?;
         let caption: Option<String> = t.get("caption")?;
-        let delay: Option<f64> = t.get("delay")?;
+        let delay = table_delay(t)?;
         let parse_mode: Option<String> = t.get("parse_mode")?;
         return Ok((chat_id, path, caption, MessageOptions { delay, parse_mode }));
     }
@@ -644,5 +733,43 @@ pub fn shift_event_args(
         (a2.unwrap_or(Value::Nil), a3, None)
     } else {
         (a1, a2, a3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlua::Lua;
+
+    #[test]
+    fn test_random_delay_range_and_text_variants() {
+        let lua = Lua::new();
+
+        // Array range { min, max }
+        let tbl_arr: Value = lua
+            .load(r#"return { chat_id = 123, text = { "Hi", "Hey" }, delay = { 1.0, 2.0 } }"#)
+            .eval()
+            .unwrap();
+        let (chat_id, text, opts) = parse_send_message_args(tbl_arr, None, None).unwrap();
+        assert_eq!(chat_id, 123);
+        assert!(text == "Hi" || text == "Hey");
+        let d = opts.delay.unwrap();
+        assert!((1.0..=2.0).contains(&d));
+
+        // Named range { min = 0.5, max = 1.5 } in MessageOptions
+        let rng_tbl: Value = lua
+            .load(r#"return { min = 0.5, max = 1.5 }"#)
+            .eval()
+            .unwrap();
+        let mopts = parse_message_options(Some(rng_tbl)).unwrap();
+        let d2 = mopts.delay.unwrap();
+        assert!((0.5..=1.5).contains(&d2));
+
+        // Empty variant array must error cleanly
+        let empty_var: Value = lua
+            .load(r#"return { chat_id = 123, text = {} }"#)
+            .eval()
+            .unwrap();
+        assert!(parse_send_message_args(empty_var, None, None).is_err());
     }
 }

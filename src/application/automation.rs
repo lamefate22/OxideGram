@@ -33,6 +33,21 @@ pub trait BotConsole: Send + Sync {
         self.ask_input(&formatted, default)
     }
 
+    /// Prompts the user to select multiple options from a predefined list of choices.
+    fn ask_multi_select(
+        &self,
+        prompt: &str,
+        choices: Vec<String>,
+        defaults: Vec<usize>,
+    ) -> Result<Vec<String>, String> {
+        let _ = defaults;
+        if choices.is_empty() {
+            return Err("No choices provided".into());
+        }
+        let first = self.ask_select(prompt, choices, None)?;
+        Ok(vec![first])
+    }
+
     /// Prompts the user for a boolean confirmation (yes/no).
     fn ask_confirm(&self, prompt: &str, default: Option<bool>) -> Result<bool, String> {
         let def_str = default.map(|d| if d { "y" } else { "n" });

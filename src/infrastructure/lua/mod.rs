@@ -9,6 +9,7 @@ pub mod filters;
 pub mod flow;
 pub mod hot_reload;
 pub mod runner;
+pub mod setup;
 pub mod simulator;
 pub mod stdlib;
 pub mod stickers;

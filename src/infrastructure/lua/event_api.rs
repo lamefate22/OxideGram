@@ -3,8 +3,8 @@
 use crate::domain::automation::{ButtonKind, ChatType, FilterMatchResult, MessageMarkup};
 use crate::errors::{OxideError, ScriptError};
 use crate::infrastructure::lua::args::{
-    extract_optional_delay, is_event_table, parse_event_text_and_options, shift_event_args,
-    value_to_f64,
+    extract_optional_delay, is_event_table, parse_delay_val, parse_event_text_and_options,
+    shift_event_args, table_delay, value_to_f64,
 };
 use crate::infrastructure::lua::backend::TelegramBackend;
 use crate::infrastructure::lua::buttons::markup_to_lua_table;
@@ -202,7 +202,7 @@ fn bind_delete_pin_unpin_react(
                             .get("reaction")
                             .or_else(|_| t.get("emoji"))
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                        let d: Option<f64> = t.get("delay")?;
+                        let d = table_delay(t)?;
                         (e, d)
                     } else {
                         let e = match arg1 {
@@ -213,7 +213,7 @@ fn bind_delete_pin_unpin_react(
                                 ));
                             }
                         };
-                        (e, value_to_f64(delay_val))
+                        (e, value_to_f64(delay_val)?)
                     };
                     b.send_reaction(chat_id, message_id, &emoji, delay)
                         .await
@@ -292,10 +292,10 @@ fn bind_click_and_sticker(
                             .or_else(|_| t.get("index"))
                             .or_else(|_| t.get("data"))
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                        let d: Option<f64> = t.get("delay")?;
-                        (q, explicit_d, d)
+                        let delay = table_delay(t)?;
+                        (q, explicit_d, delay)
                     } else {
-                        (arg1, None, value_to_f64(delay_val))
+                        (arg1, None, value_to_f64(delay_val)?)
                     };
 
                     if let Some(ref data_str) = explicit_data {
@@ -405,6 +405,75 @@ fn bind_click_and_sticker(
         .map_err(ScriptError::LuaError)?;
     event_table
         .set("reply_sticker", reply_sticker_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    let markup_has = markup.clone();
+    let has_button_fn = lua
+        .create_function(move |_, (a1, a2): (Value, Option<Value>)| {
+            let (query_val, _, _) = shift_event_args(a1, a2, None);
+            let query = match query_val {
+                Value::String(s) => s.to_str()?.to_string(),
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "has_button expects query string".into(),
+                    ));
+                }
+            };
+            Ok(markup_has.find_button(&query).is_some())
+        })
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("has_button", has_button_fn)
+        .map_err(ScriptError::LuaError)?;
+
+    let b = Arc::clone(backend);
+    let typing_fn = lua
+        .create_async_function(
+            move |_, (a1, a2, a3): (Value, Option<Value>, Option<Value>)| {
+                let b = Arc::clone(&b);
+                async move {
+                    let (arg1, arg2, _) = shift_event_args(a1, a2, a3);
+                    let (delay_opt, action): (Option<f64>, Option<String>) = match arg1 {
+                        Value::Nil => (None, None),
+                        Value::String(s) => {
+                            let act = s.to_str()?.to_string();
+                            let d = match arg2 {
+                                Some(v) => parse_delay_val(&v)?,
+                                None => None,
+                            };
+                            (d, Some(act))
+                        }
+                        Value::Table(ref t)
+                            if t.contains_key("action")? || t.contains_key("delay")? =>
+                        {
+                            let act: Option<String> = t.get("action")?;
+                            let d = table_delay(t)?;
+                            (d, act)
+                        }
+                        other => {
+                            let d = parse_delay_val(&other)?;
+                            let act = match arg2 {
+                                Some(Value::String(s)) => Some(s.to_str()?.to_string()),
+                                _ => None,
+                            };
+                            (d, act)
+                        }
+                    };
+                    b.send_typing(chat_id, action.as_deref())
+                        .await
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    if let Some(secs) = delay_opt
+                        && secs > 0.0
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .map_err(ScriptError::LuaError)?;
+    event_table
+        .set("typing", typing_fn)
         .map_err(ScriptError::LuaError)?;
 
     Ok(())

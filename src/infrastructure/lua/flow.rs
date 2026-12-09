@@ -630,75 +630,118 @@ async fn dispatch_flow_event(
     Ok(())
 }
 
-/// Registers the `ox.flow(name, [options])` constructor in Lua.
+fn build_flow_instance(
+    lua_outer: &Lua,
+    flow_name: String,
+    options_val: Option<Table>,
+) -> Result<Table, mlua::Error> {
+    let mut target_chats: Option<Vec<i64>> = None;
+    let mut default_timeout: Option<f64> = None;
+    let mut initial_step: Option<String> = None;
+
+    if let Some(ref opts) = options_val {
+        if let Ok(chat_id) = opts
+            .get::<i64>("chats")
+            .or_else(|_| opts.get::<i64>("chat"))
+            .or_else(|_| opts.get::<i64>("chat_id"))
+            .or_else(|_| opts.get::<i64>("target_chat"))
+        {
+            target_chats = Some(vec![chat_id]);
+        } else if let Ok(chats_table) = opts
+            .get::<Table>("chats")
+            .or_else(|_| opts.get::<Table>("target_chats"))
+        {
+            target_chats = Some(
+                chats_table
+                    .sequence_values::<i64>()
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        default_timeout = opts.get::<Option<f64>>("timeout")?;
+        initial_step = opts.get::<Option<String>>("initial")?;
+    }
+
+    let coordinator = Arc::new(FlowCoordinator {
+        name: flow_name.clone(),
+        target_chats,
+        initial_step: RwLock::new(initial_step),
+        sessions: RwLock::new(HashMap::new()),
+        default_timeout,
+        steps: RwLock::new(HashMap::new()),
+        globals: RwLock::new(Vec::new()),
+        commands: RwLock::new(Vec::new()),
+    });
+
+    let flow_table = lua_outer.create_table()?;
+    flow_table.set("name", flow_name)?;
+    let ctx_data = lua_outer.create_table()?;
+    flow_table.set("data", ctx_data.clone())?;
+
+    register_flow_methods(lua_outer, &flow_table, &coordinator)?;
+
+    let filter_table = build_flow_filter_table(
+        lua_outer,
+        options_val.as_ref(),
+        coordinator.target_chats.as_ref(),
+    )?;
+
+    let coord_disp = Arc::clone(&coordinator);
+    let dispatch_fn = lua_outer.create_async_function(move |lua, event_table: Table| {
+        let coord = Arc::clone(&coord_disp);
+        let data_sub = ctx_data.clone();
+        async move { dispatch_flow_event(&lua, &coord, &data_sub, event_table).await }
+    })?;
+
+    let on_message_reg: Function = lua_outer.globals().get::<Table>("ox")?.get("on_message")?;
+    on_message_reg.call::<()>((filter_table, dispatch_fn))?;
+
+    Ok(flow_table)
+}
+
+/// Registers the `ox.flow(name, [options])` and `ox.chat(chat_id, [options])` constructors in Lua.
 pub fn register_flow_api(lua: &Lua, ox_table: &Table) -> Result<(), mlua::Error> {
     let flow_constructor = lua.create_function(
         |lua_outer, (flow_name, options_val): (String, Option<Table>)| {
-            let mut target_chats: Option<Vec<i64>> = None;
-            let mut default_timeout: Option<f64> = None;
-            let mut initial_step: Option<String> = None;
-
-            if let Some(ref opts) = options_val {
-                if let Ok(chat_id) = opts
-                    .get::<i64>("chats")
-                    .or_else(|_| opts.get::<i64>("chat"))
-                    .or_else(|_| opts.get::<i64>("target_chat"))
-                {
-                    target_chats = Some(vec![chat_id]);
-                } else if let Ok(chats_table) = opts
-                    .get::<Table>("chats")
-                    .or_else(|_| opts.get::<Table>("target_chats"))
-                {
-                    target_chats = Some(
-                        chats_table
-                            .sequence_values::<i64>()
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
-                }
-                default_timeout = opts.get::<Option<f64>>("timeout")?;
-                initial_step = opts.get::<Option<String>>("initial")?;
-            }
-
-            let coordinator = Arc::new(FlowCoordinator {
-                name: flow_name.clone(),
-                target_chats,
-                initial_step: RwLock::new(initial_step),
-                sessions: RwLock::new(HashMap::new()),
-                default_timeout,
-                steps: RwLock::new(HashMap::new()),
-                globals: RwLock::new(Vec::new()),
-                commands: RwLock::new(Vec::new()),
-            });
-
-            let flow_table = lua_outer.create_table()?;
-            flow_table.set("name", flow_name)?;
-            let ctx_data = lua_outer.create_table()?;
-            flow_table.set("data", ctx_data.clone())?;
-
-            register_flow_methods(lua_outer, &flow_table, &coordinator)?;
-
-            let filter_table = build_flow_filter_table(
-                lua_outer,
-                options_val.as_ref(),
-                coordinator.target_chats.as_ref(),
-            )?;
-
-            let coord_disp = Arc::clone(&coordinator);
-            let dispatch_fn = lua_outer.create_async_function(move |lua, event_table: Table| {
-                let coord = Arc::clone(&coord_disp);
-                let data_sub = ctx_data.clone();
-                async move { dispatch_flow_event(&lua, &coord, &data_sub, event_table).await }
-            })?;
-
-            let on_message_reg: Function =
-                lua_outer.globals().get::<Table>("ox")?.get("on_message")?;
-            on_message_reg.call::<()>((filter_table, dispatch_fn))?;
-
-            Ok(flow_table)
+            build_flow_instance(lua_outer, flow_name, options_val)
         },
     )?;
-
     ox_table.set("flow", flow_constructor)?;
+
+    let chat_constructor = lua.create_function(
+        |lua_outer, (arg1, options_opt): (Value, Option<Table>)| match arg1 {
+            Value::Integer(chat_id) => {
+                let opts = options_opt.unwrap_or(lua_outer.create_table()?);
+                if !opts.contains_key("chats")? && !opts.contains_key("chat")? {
+                    opts.set("chats", chat_id)?;
+                }
+                let name: String = opts
+                    .get::<Option<String>>("name")?
+                    .unwrap_or_else(|| format!("chat_{chat_id}"));
+                build_flow_instance(lua_outer, name, Some(opts))
+            }
+            Value::Number(chat_num) => {
+                let chat_id = chat_num as i64;
+                let opts = options_opt.unwrap_or(lua_outer.create_table()?);
+                if !opts.contains_key("chats")? && !opts.contains_key("chat")? {
+                    opts.set("chats", chat_id)?;
+                }
+                let name: String = opts
+                    .get::<Option<String>>("name")?
+                    .unwrap_or_else(|| format!("chat_{chat_id}"));
+                build_flow_instance(lua_outer, name, Some(opts))
+            }
+            Value::Table(tbl) => {
+                let name: String = tbl
+                    .get::<Option<String>>("name")?
+                    .unwrap_or_else(|| "chat".to_string());
+                build_flow_instance(lua_outer, name, Some(tbl))
+            }
+            _ => Err(mlua::Error::RuntimeError(
+                "ox.chat expects chat_id (integer) or options table".into(),
+            )),
+        },
+    )?;
+    ox_table.set("chat", chat_constructor)?;
     Ok(())
 }
 
@@ -913,5 +956,35 @@ mod tests {
             .call((&flow, 777i64))
             .unwrap();
         assert_eq!(step_after_second, "first");
+    }
+
+    #[test]
+    fn test_ox_chat_shortcut_registers_filtered_flow() {
+        let lua = Lua::new();
+        let ox = lua.create_table().unwrap();
+
+        let captured_filter = Arc::new(std::sync::Mutex::new(None::<i64>));
+        let cf_clone = Arc::clone(&captured_filter);
+        ox.set(
+            "on_message",
+            lua.create_function(move |_, (filter, _cb): (Table, Function)| {
+                *cf_clone.lock().unwrap() = filter.get::<Option<i64>>("chats").ok().flatten();
+                Ok(())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        register_flow_api(&lua, &ox).unwrap();
+        lua.globals().set("ox", ox).unwrap();
+
+        let script = r#"
+            local bot = ox.chat(5368542790, { timeout = 30 })
+            bot:on("hello", function(event) end)
+            return bot.name
+        "#;
+        let name: String = lua.load(script).eval().unwrap();
+        assert_eq!(name, "chat_5368542790");
+        assert_eq!(*captured_filter.lock().unwrap(), Some(5368542790));
     }
 }

@@ -6,6 +6,7 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 use tracing::{debug, error, warn};
 
@@ -15,6 +16,7 @@ pub struct BotStorage {
     file_path: PathBuf,
     data: Arc<RwLock<BTreeMap<String, JsonValue>>>,
     flush_lock: Arc<tokio::sync::Mutex<()>>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl BotStorage {
@@ -65,7 +67,32 @@ impl BotStorage {
             file_path,
             data: Arc::new(RwLock::new(initial_data)),
             flush_lock: Arc::new(tokio::sync::Mutex::new(())),
+            dirty: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Reads a cached JSON value synchronously without blocking (best-effort during startup).
+    pub fn get_sync(&self, key: &str) -> Option<JsonValue> {
+        self.data
+            .try_read()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+    }
+
+    /// Stores a JSON value in memory synchronously and marks storage dirty for async flush.
+    pub fn set_sync(&self, key: String, val: JsonValue) {
+        if let Ok(mut guard) = self.data.try_write() {
+            guard.insert(key, val);
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Flushes storage to disk only if synchronous startup helpers marked it dirty.
+    pub async fn flush_if_dirty(&self) -> Result<(), String> {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            self.flush().await?;
+        }
+        Ok(())
     }
 
     /// Persists the current in-memory state to disk as pretty JSON atomically and serialized.

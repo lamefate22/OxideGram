@@ -104,13 +104,17 @@ impl LuaBotRunner {
             Arc::clone(&self.console),
             self.stop_tx.clone(),
             Arc::clone(&self.timer_hub),
-            storage,
+            storage.clone(),
         )?;
 
         self.lua
             .load(&content)
             .exec()
             .map_err(ScriptError::LuaError)?;
+
+        if let Err(e) = storage.flush_if_dirty().await {
+            tracing::warn!(error = %e, "Failed to persist startup configuration presets");
+        }
 
         Ok(self.message_handlers.lock().await.len())
     }

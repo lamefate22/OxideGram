@@ -1,6 +1,7 @@
 //! Telegram sticker resolution, caching, and sending module for Lua automation.
 
 use crate::infrastructure::NETWORK_TIMEOUT;
+use crate::infrastructure::lua::args::{parse_delay_val, table_delay};
 use crate::infrastructure::lua::transport::{
     apply_optional_delay, invoke_send_message, invoke_with_flood_wait,
 };
@@ -170,30 +171,70 @@ impl StickerTarget {
             return Ok(Self::LocalFile { path, emoji });
         }
 
-        // 3. Sticker set / pack (supports `set`, `pack`, `sticker_set`, `sticker`, `name`)
-        let raw_set: Option<String> = t
+        // 3. Sticker set / pack / source string (named keys or positional element [1])
+        let named_set: Option<String> = t
             .get("set")
             .or_else(|_| t.get("pack"))
             .or_else(|_| t.get("sticker_set"))
             .or_else(|_| t.get("sticker"))
             .or_else(|_| t.get("name"))
+            .or_else(|_| t.get("source"))
+            .or_else(|_| t.get("url"))
+            .or_else(|_| t.get("target"))
             .ok();
 
-        if let Some(raw) = raw_set {
-            let has_explicit_sub = t.contains_key("index")?
-                || t.contains_key("id")?
-                || t.contains_key("emoji")?
-                || t.contains_key("emoticon")?;
-            if !has_explicit_sub
-                && (raw.contains(':') || raw.contains('#'))
-                && !raw.starts_with("http")
-                && !raw.starts_with("tg:")
-            {
+        let (raw_source, sub_pos_idx) = if let Some(named) = named_set {
+            (Some(named), 1usize)
+        } else if let Ok(Value::String(s)) = t.raw_get::<Value>(1) {
+            (Some(s.to_str()?.to_string()), 2usize)
+        } else {
+            (None, 1usize)
+        };
+
+        if let Some(raw) = raw_source {
+            let mut index: Option<usize> = t.get("index").or_else(|_| t.get("id")).ok();
+            let mut emoji: Option<String> = t.get("emoji").or_else(|_| t.get("emoticon")).ok();
+
+            if index.is_none() && emoji.is_none() {
+                match t.raw_get::<Value>(sub_pos_idx) {
+                    Ok(Value::Integer(i)) if i >= 1 => index = Some(i as usize),
+                    Ok(Value::Integer(i)) => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Sticker index must be >= 1, got {i}"
+                        )));
+                    }
+                    Ok(Value::Number(n)) if n >= 1.0 => index = Some(n as usize),
+                    Ok(Value::Number(n)) => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Sticker index must be >= 1, got {n}"
+                        )));
+                    }
+                    Ok(Value::String(s)) => {
+                        let txt = s.to_str()?.trim().to_string();
+                        if !txt.is_empty() {
+                            emoji = Some(txt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if index == Some(0) {
+                return Err(mlua::Error::RuntimeError(
+                    "Sticker index must be >= 1, got 0".into(),
+                ));
+            }
+
+            if index.is_none() && emoji.is_none() {
                 return Self::from_string(&raw);
             }
+
             let set_name = clean_sticker_set_name(&raw);
-            let index: Option<usize> = t.get("index").or_else(|_| t.get("id")).ok();
-            let emoji: Option<String> = t.get("emoji").or_else(|_| t.get("emoticon")).ok();
+            if set_name.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "Sticker pack name cannot be empty".into(),
+                ));
+            }
             return Ok(Self::Pack {
                 set_name,
                 index,
@@ -220,13 +261,18 @@ impl StickerTarget {
     }
 }
 
-/// Helper to parse optional numeric delay from Lua value.
-fn parse_delay(val: Option<Value>) -> Option<f64> {
+/// Helper to parse optional numeric or range delay from Lua value.
+fn parse_delay(val: Option<Value>) -> Result<Option<f64>, mlua::Error> {
     match val {
-        Some(Value::Number(n)) => Some(n),
-        Some(Value::Integer(i)) => Some(i as f64),
-        Some(Value::Table(t)) => t.get::<Option<f64>>("delay").unwrap_or(None),
-        _ => None,
+        Some(Value::Table(ref t)) => {
+            if t.contains_key("delay")? {
+                table_delay(t)
+            } else {
+                parse_delay_val(&Value::Table(t.clone()))
+            }
+        }
+        Some(v) => parse_delay_val(&v),
+        None => Ok(None),
     }
 }
 
@@ -256,7 +302,7 @@ pub fn parse_send_sticker_args(
             .map_err(|_| {
                 mlua::Error::RuntimeError("send_sticker options table requires 'chat_id'".into())
             })?;
-        let delay: Option<f64> = t.get("delay").ok();
+        let delay = table_delay(t)?;
         let target = StickerTarget::from_table(t)?;
         return Ok((chat_id, target, delay));
     }
@@ -281,7 +327,7 @@ pub fn parse_send_sticker_args(
     match arg2 {
         Value::Table(ref t) => {
             let target = StickerTarget::from_table(t)?;
-            let delay = parse_delay(a3);
+            let delay = parse_delay(a3)?;
             Ok((chat_id, target, delay))
         }
         Value::String(ref s) => {
@@ -299,7 +345,7 @@ pub fn parse_send_sticker_args(
                         index: Some(idx as usize),
                         emoji: None,
                     };
-                    let delay = parse_delay(a4);
+                    let delay = parse_delay(a4)?;
                     Ok((chat_id, target, delay))
                 }
                 Some(Value::String(ref emoji_s)) => {
@@ -309,17 +355,17 @@ pub fn parse_send_sticker_args(
                         index: None,
                         emoji: Some(emoji_s.to_str()?.to_string()),
                     };
-                    let delay = parse_delay(a4);
+                    let delay = parse_delay(a4)?;
                     Ok((chat_id, target, delay))
                 }
                 Some(Value::Table(ref opt_t)) => {
                     let target = StickerTarget::from_string_and_table(&raw_str, opt_t)?;
-                    let delay = opt_t.get::<Option<f64>>("delay").unwrap_or(None);
+                    let delay = table_delay(opt_t)?;
                     Ok((chat_id, target, delay))
                 }
                 _ => {
                     let target = StickerTarget::from_string(&raw_str)?;
-                    let delay = parse_delay(a3);
+                    let delay = parse_delay(a3)?;
                     Ok((chat_id, target, delay))
                 }
             }
@@ -347,10 +393,10 @@ pub fn parse_reply_sticker_args(
     match a1 {
         Value::Table(ref t) => {
             let target = StickerTarget::from_table(t)?;
-            let delay = t
-                .get::<Option<f64>>("delay")
-                .unwrap_or(None)
-                .or_else(|| parse_delay(a2));
+            let delay = match table_delay(t)? {
+                Some(d) => Some(d),
+                None => parse_delay(a2)?,
+            };
             Ok((target, delay))
         }
         Value::String(ref s) => {
@@ -368,7 +414,7 @@ pub fn parse_reply_sticker_args(
                         index: Some(idx as usize),
                         emoji: None,
                     };
-                    let delay = parse_delay(a3);
+                    let delay = parse_delay(a3)?;
                     Ok((target, delay))
                 }
                 Some(Value::String(ref emoji_s)) => {
@@ -378,17 +424,17 @@ pub fn parse_reply_sticker_args(
                         index: None,
                         emoji: Some(emoji_s.to_str()?.to_string()),
                     };
-                    let delay = parse_delay(a3);
+                    let delay = parse_delay(a3)?;
                     Ok((target, delay))
                 }
                 Some(Value::Table(ref opt_t)) => {
                     let target = StickerTarget::from_string_and_table(&raw_str, opt_t)?;
-                    let delay = opt_t.get::<Option<f64>>("delay").unwrap_or(None);
+                    let delay = table_delay(opt_t)?;
                     Ok((target, delay))
                 }
                 _ => {
                     let target = StickerTarget::from_string(&raw_str)?;
-                    let delay = parse_delay(a2);
+                    let delay = parse_delay(a2)?;
                     Ok((target, delay))
                 }
             }
@@ -795,6 +841,83 @@ mod tests {
                 id: 123456,
                 access_hash: 999,
                 file_reference: b"ref_bytes".to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_send_sticker_table_with_positional_url_and_pack_index() {
+        let lua = Lua::new();
+
+        // Mixed named chat_id + positional URL#index:
+        // ox.send_sticker { chat_id = 5368542790, "https://t.me/addstickers/UkrainianSuperior_by_fStikBot#2" }
+        let tbl_url: Table = lua
+            .load(r#"return { chat_id = 5368542790, "https://t.me/addstickers/UkrainianSuperior_by_fStikBot#2" }"#)
+            .eval()
+            .unwrap();
+        let (chat_id, target, delay) =
+            parse_send_sticker_args(Value::Table(tbl_url), None, None, None).unwrap();
+        assert_eq!(chat_id, 5368542790);
+        assert_eq!(delay, None);
+        assert_eq!(
+            target,
+            StickerTarget::Pack {
+                set_name: "UkrainianSuperior_by_fStikBot".into(),
+                index: Some(2),
+                emoji: None,
+            }
+        );
+
+        // Mixed named chat_id + positional pack + positional index + delay:
+        let tbl_pair: Table = lua
+            .load(r#"return { chat_id = 5368542790, "HotCherry", 3, delay = 0.5 }"#)
+            .eval()
+            .unwrap();
+        let (chat_id2, target2, delay2) =
+            parse_send_sticker_args(Value::Table(tbl_pair), None, None, None).unwrap();
+        assert_eq!(chat_id2, 5368542790);
+        assert_eq!(delay2, Some(0.5));
+        assert_eq!(
+            target2,
+            StickerTarget::Pack {
+                set_name: "HotCherry".into(),
+                index: Some(3),
+                emoji: None,
+            }
+        );
+
+        // Named `set` containing full URL#index:
+        let tbl_set_url: Table = lua
+            .load(
+                r#"return { chat_id = 5368542790, set = "https://t.me/addstickers/HotCherry#4" }"#,
+            )
+            .eval()
+            .unwrap();
+        let (_, target3, _) =
+            parse_send_sticker_args(Value::Table(tbl_set_url), None, None, None).unwrap();
+        assert_eq!(
+            target3,
+            StickerTarget::Pack {
+                set_name: "HotCherry".into(),
+                index: Some(4),
+                emoji: None,
+            }
+        );
+
+        // reply_sticker { "Pack#2" }
+        let reply_tbl: Table = lua
+            .load(r#"return { "https://t.me/addstickers/UkrainianSuperior_by_fStikBot#2", delay = 0.25 }"#)
+            .eval()
+            .unwrap();
+        let (reply_target, reply_delay) =
+            parse_reply_sticker_args(Value::Table(reply_tbl), None, None).unwrap();
+        assert_eq!(reply_delay, Some(0.25));
+        assert_eq!(
+            reply_target,
+            StickerTarget::Pack {
+                set_name: "UkrainianSuperior_by_fStikBot".into(),
+                index: Some(2),
+                emoji: None,
             }
         );
     }

@@ -96,6 +96,10 @@ impl BotSimulator {
             .exec()
             .map_err(ScriptError::LuaError)?;
 
+        if let Err(e) = self.storage.flush_if_dirty().await {
+            tracing::warn!(error = %e, "Failed to persist startup configuration presets");
+        }
+
         let count = self.handlers.lock().await.len();
         info!(
             path = %self.script_path.display(),
@@ -592,6 +596,33 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(500), sim.timer_rx.recv()).await;
         assert!(fired.is_ok() && fired.unwrap().is_some());
         sim.timer_hub.cancel_all();
+        let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn test_simulator_event_has_button_and_typing() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join("test_sim_ergonomics.lua");
+        let script = r#"
+            ox.on_message(function(event)
+                assert(event:has_button("Confirm") == true)
+                assert(event.has_button("Missing") == false)
+                event:typing(0.01)
+                event:reply({ "Variant A", "Variant B" }, { 0.01, 0.02 })
+            end)
+        "#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let console = Arc::new(MockConsole);
+        let mut sim = BotSimulator::new(&script_path, console).await.unwrap();
+        sim.load_script().await.unwrap();
+        *sim.active_markup.write().await = MessageMarkup {
+            rows: vec![KeyboardRow {
+                buttons: vec![BotButton::new("Confirm ✅", ButtonKind::Text)],
+            }],
+            is_inline: false,
+        };
+        sim.simulate_incoming("check").await.unwrap();
         let _ = std::fs::remove_file(&script_path);
     }
 }

@@ -69,9 +69,15 @@ fn prompt_validated_text(
     validate_fn: Option<&Function>,
     cfg: Option<&Table>,
 ) -> Result<String, mlua::Error> {
+    let effective_default = if required {
+        default.filter(|s| !s.trim().is_empty())
+    } else {
+        default
+    };
+
     for _ in 0..MAX_PROMPT_RETRIES {
         let answer = console
-            .ask_input(prompt, default)
+            .ask_input(prompt, effective_default)
             .map_err(mlua::Error::RuntimeError)?;
 
         if required && answer.trim().is_empty() {

@@ -12,11 +12,9 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
 
 // Focused submodule re-exports preserving compatibility for callers and tests.
-pub use crate::infrastructure::lua::args::{extract_log_msg, parse_media_send_args};
 #[cfg(test)]
-pub use crate::infrastructure::lua::args::{
-    parse_confirm_args, parse_message_options, parse_select_args,
-};
+pub use crate::infrastructure::lua::args::parse_message_options;
+pub use crate::infrastructure::lua::args::{extract_log_msg, parse_media_send_args};
 pub use crate::infrastructure::lua::event_api::create_event_table;
 pub use crate::infrastructure::lua::timers::{TimerHub, create_stop_function};
 pub use crate::infrastructure::lua::transport::resolve_peer_ref;

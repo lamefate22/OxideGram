@@ -99,30 +99,42 @@ mod tests {
         assert!(parse_message_filter(&invalid_pattern).is_err());
     }
 
-    #[test]
-    fn anonchat_script_loads_with_startup_input_api() {
+    #[tokio::test]
+    async fn anonchat_script_loads_with_startup_input_api() {
+        struct MockStartupConsole;
+        impl crate::application::automation::BotConsole for MockStartupConsole {
+            fn ask_input(&self, _prompt: &str, default: Option<&str>) -> Result<String, String> {
+                Ok(default
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("hello")
+                    .to_string())
+            }
+            fn ask_select(
+                &self,
+                _prompt: &str,
+                choices: Vec<String>,
+                default: Option<&str>,
+            ) -> Result<String, String> {
+                Ok(default.unwrap_or(&choices[0]).to_string())
+            }
+            fn ask_confirm(&self, _prompt: &str, default: Option<bool>) -> Result<bool, String> {
+                Ok(default.unwrap_or(false))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("anon_test_{}", rand::random::<u64>()));
+        let storage = crate::infrastructure::lua::storage::BotStorage::open(&dir, "anonchat").await;
+
         let lua = Lua::new();
         let ox = lua.create_table().unwrap();
         crate::infrastructure::lua::stdlib::register_stdlib(&lua, Some(&ox)).unwrap();
+        let console: Arc<dyn crate::application::automation::BotConsole> =
+            Arc::new(MockStartupConsole);
+        crate::infrastructure::lua::setup::register_prompt_and_setup_api(
+            &lua, &ox, console, storage,
+        )
+        .unwrap();
 
-        let select = lua
-            .create_function(
-                |_, (arg1, arg2, arg3): (Value, Option<Value>, Option<Value>)| {
-                    let (_, _, def) =
-                        crate::infrastructure::lua::api::parse_select_args(arg1, arg2, arg3)?;
-                    Ok(def.unwrap_or_else(|| "text".to_string()))
-                },
-            )
-            .unwrap();
-        let confirm = lua
-            .create_function(|_, (arg1, arg2): (Value, Option<bool>)| {
-                let (_, def) = crate::infrastructure::lua::api::parse_confirm_args(arg1, arg2)?;
-                Ok(def.unwrap_or(false))
-            })
-            .unwrap();
-        let input = lua
-            .create_function(|_, (_prompt, _def): (Value, Option<String>)| Ok("hello".to_string()))
-            .unwrap();
         let handlers = Arc::new(AtomicUsize::new(0));
         let handler_count = Arc::clone(&handlers);
         let on_message = lua
@@ -132,9 +144,6 @@ mod tests {
             })
             .unwrap();
 
-        ox.set("select", select).unwrap();
-        ox.set("confirm", confirm).unwrap();
-        ox.set("input", input).unwrap();
         ox.set("on_message", on_message).unwrap();
         ox.set(
             "send_message",
@@ -153,6 +162,7 @@ mod tests {
             .exec()
             .unwrap();
         assert_eq!(handlers.load(Ordering::Relaxed), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
